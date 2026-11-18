@@ -1,0 +1,580 @@
+= Sesión 7: SwiftData, una alternativa más de persistencia
+:lang: es
+:toc-title: Índice
+:figure-caption: Figura
+:table-caption: Tabla
+:example-caption: Ejemplo
+:toc: left
+:toclevels: 3
+:source-highlighter: highlight.js
+:icons: font
+
+En la sesión 6 las tareas se guardaron en un fichero JSON detrás del protocolo `StorageProvider`. En esta sesión la línea de productos *evoluciona*: el punto de variación «Persistencia» recibe una alternativa nueva, *SwiftData*, la base de datos de Apple. El ViewModel y las vistas de la lista no cambian. SwiftData solo existe en los sistemas de Apple, así que veremos cómo una alternativa puede estar disponible en unas plataformas y no en otras.
+
+[NOTE]
+====
+*Código de ejemplo:* https://github.com/uallps/TaskApp-2026[uallps/TaskApp-2026]. La etiqueta `sesion-7` contiene el estado del proyecto al terminar esta sesión: `git clone https://github.com/uallps/TaskApp-2026.git` y `git checkout sesion-7`.
+====
+
+====
+.Objetivos de aprendizaje
+* Añadir una alternativa a un punto de variación que ya existe sin tocar el código que lo usa.
+* Separar el modelo de la app (`struct Task`) del modelo de la base de datos (`@Model TaskEntity`).
+* Guardar y leer con SwiftData: `ModelContainer`, `ModelContext`, `FetchDescriptor`, `insert`, `delete` y `save`.
+* Compilar código solo donde existe una biblioteca, con `#if canImport(...)`.
+* Elegir la alternativa en ejecución (Ajustes) y conservar la elección.
+====
+
+Al terminar, en macOS se elige en Ajustes dónde se guardan las tareas; cada almacenamiento conserva sus propias tareas. En Linux y Windows la app es la misma que en la sesión 6 y guarda siempre en JSON:
+
+[cols="1,1",frame=none,grid=none]
+|===
+a| .Ajustes con el almacenamiento (macOS)
+image::s7-macos-ajustes.png[Ajustes en macOS con la sección Almacenamiento y SwiftData elegido]
+a| .Tareas guardadas en SwiftData (macOS)
+image::s7-macos-swiftdata.png[Lista de tareas en macOS guardada en SwiftData, con una tarea editada y otra completada]
+a| .Volviendo a JSON, sus tareas siguen ahí (macOS)
+image::s7-macos-json.png[Lista de tareas en macOS al volver a JSON: las tres tareas de ejemplo]
+a| .Ajustes en Linux: sin elección, siempre JSON
+image::s7-linux-ajustes.png[Ajustes en Linux, sin la sección Almacenamiento]
+|===
+
+== Teoría (30 min)
+
+=== La línea de productos evoluciona
+
+En la sesión 3 dibujamos «Persistencia» como característica obligatoria con un grupo *alternativo* (XOR): un producto guarda sus datos de una sola forma. En la sesión 6 implementamos una alternativa, JSON. Hoy añadimos otra:
+
+[plantuml]
+----
+@startuml
+title Persistencia en TaskApp (sesión 7)
+
+skinparam monochrome true
+skinparam ranksep 25
+skinparam rectangle {
+    roundCorner 5
+}
+
+rectangle "TaskApp Pro" as App
+rectangle "Gestión de Tareas" as Gestion
+rectangle "Persistencia" as Pers
+rectangle "JSON"
+rectangle "SwiftData\n(solo Apple)" as SD
+
+App --@ Gestion
+App --@ Pers
+
+' Grupo alternativo para Persistencia (XOR)
+interface PersI as " " #black
+Pers -- PersI
+PersI -- "JSON"
+PersI -- SD
+@enduml
+----
+
+Evolucionar bien una línea de productos significa que *añadir* una variante no obliga a *cambiar* lo que ya funciona. Gracias al protocolo de la sesión 6, la alternativa nueva es un fichero nuevo que cumple `StorageProvider`; el ViewModel ni se entera.
+
+[NOTE]
+====
+En el diagrama de la sesión 3 la segunda alternativa se llamaba «Core Data». *SwiftData* es la forma actual de usar esa misma base de datos de Apple desde Swift: por debajo guarda en un fichero SQLite gestionado por Core Data, pero se escribe con clases Swift y macros en lugar de un editor de modelos. Las dos son de Apple y *ninguna existe en Linux ni en Windows*.
+====
+
+=== Dos decisiones, en dos momentos
+
+[cols="1,1,2",options="header"]
+|===
+| Pregunta | Cuándo se decide | Cómo
+
+| ¿Qué alternativas *existen* en este producto?
+| Al compilar
+| `#if canImport(SwiftData)`: en Apple, sí; en Linux y Windows el código de SwiftData no se compila.
+
+| ¿Cuál se *usa* ahora?
+| En ejecución
+| Un ajuste (`AppConfig.storageType`) guardado en UserDefaults, que se cambia en Ajustes.
+|===
+
+Es lo mismo que en la sesión 4 con las prioridades (trait o target en compilación y flag en ejecución), con una diferencia: aquí quien decide si la alternativa se compila es la *plataforma*, no el producto que elegimos.
+
+`#if canImport(Modulo)` pregunta al compilador si ese módulo existe donde se está compilando. Es mejor que `#if os(macOS) || os(iOS)` porque dice *qué* necesitamos (SwiftData), no *dónde* creemos que está.
+
+=== SwiftData en cinco piezas
+
+[cols="1,3",options="header"]
+|===
+| Pieza | Papel
+
+| `@Model`
+| Macro que convierte una clase en algo que SwiftData sabe guardar. Cada propiedad es una columna.
+
+| `ModelContainer`
+| La base de datos: el esquema (qué clases se guardan) y el fichero donde vive.
+
+| `ModelContext`
+| El espacio de trabajo: se insertan, cambian y borran objetos, y `save()` los escribe en el fichero.
+
+| `FetchDescriptor`
+| Una consulta: qué tipo se lee, con qué filtro (`#Predicate`) y en qué orden (`SortDescriptor`).
+
+| `@Attribute(.unique)`
+| Una propiedad que no se puede repetir: dos objetos con el mismo `id` serían el mismo.
+|===
+
+=== ¿Por qué no convertir `Task` en un `@Model`?
+
+`@Model` solo funciona con *clases*, y `Task` es un *struct*. Convertirla tendría un coste alto en el resto de la app:
+
+[cols="1,1,1",options="header"]
+|===
+| | `struct Task` (lo que usa la app) | `@Model class TaskEntity` (lo que guarda SwiftData)
+
+| Copias
+| Cada copia es independiente: el `Binding` del detalle (sesión 5) y el `didSet` del ViewModel (sesión 6) dependen de ello.
+| Todas las referencias apuntan al mismo objeto.
+
+| JSON
+| `Codable` sin escribir código.
+| Habría que escribir `Codable` a mano.
+
+| Linux y Windows
+| Compila.
+| No compila: `@Model` es de SwiftData.
+|===
+
+Por eso hay *dos modelos*: `Task`, el de la app, igual que en la sesión 6, y `TaskEntity`, el de la base de datos, que solo conoce el almacenamiento de SwiftData. Este convierte de uno a otro al guardar y al leer. Es un patrón muy común: la base de datos no impone su forma al resto de la aplicación.
+
+== Demostración: TaskApp con SwiftData (1 h 15 min)
+
+Partimos de la sesión 6. Los ficheros nuevos van en `Infrastructure/Persistence/`. Como el proyecto de Xcode usa carpetas sincronizadas, basta con crear los ficheros en esa carpeta.
+
+=== Paso 1: el modelo de la base de datos
+
+Fichero nuevo `Infrastructure/Persistence/SwiftDataStorageProvider.swift`. Empieza con la entidad:
+
+[source,swift]
+----
+// SwiftData solo existe en los sistemas de Apple. En Linux y Windows este fichero
+// queda vacío al compilar y la app guarda siempre en JSON.
+#if canImport(SwiftData) // <1>
+import Foundation
+import SwiftData
+
+/// Cómo guarda SwiftData una tarea. `Task` sigue siendo un struct que usan las vistas
+/// y el ViewModel; esta clase solo la conoce el almacenamiento.
+@Model // <2>
+final class TaskEntity {
+    @Attribute(.unique) var id: UUID // <3>
+    var title: String
+    var isCompleted: Bool
+    var dueDate: Date?
+    var priority: Priority? // <4>
+    /// SwiftData no guarda el orden de la lista: lo guardamos nosotros.
+    var position: Int // <5>
+
+    init(task: Task, position: Int) { // <6>
+        id = task.id
+        title = task.title
+        isCompleted = task.isCompleted
+        dueDate = task.dueDate
+        priority = task.priority
+        self.position = position
+    }
+
+    /// Copia en la entidad lo que se ha cambiado en la tarea.
+    func update(from task: Task, position: Int) { // <7>
+        title = task.title
+        isCompleted = task.isCompleted
+        dueDate = task.dueDate
+        priority = task.priority
+        self.position = position
+    }
+
+    /// La tarea que usan las vistas.
+    var task: Task { // <8>
+        Task(id: id, title: title, isCompleted: isCompleted, dueDate: dueDate, priority: priority)
+    }
+}
+----
+<1> Todo el fichero queda dentro de `#if canImport(SwiftData)` … `#endif` (el `#endif` está al final del paso 2). En Linux y Windows el compilador lo salta entero.
+<2> `@Model` genera el código que SwiftData necesita para guardar la clase. Tiene que ser una clase (`final class`), no un struct.
+<3> El `id` de la tarea es único: así se reconoce la misma tarea al guardar de nuevo.
+<4> Un `enum` que es `Codable` (lo hicimos en la sesión 6) se guarda tal cual.
+<5> Una base de datos no tiene orden: devuelve las filas como quiere. Para que la lista no se desordene al reiniciar, guardamos la posición de cada tarea.
+<6> De `Task` a entidad, para guardar una tarea nueva.
+<7> Para una tarea que ya estaba guardada, se cambian sus propiedades. No se crea otra.
+<8> De entidad a `Task`, al leer. Las vistas nunca ven un `TaskEntity`.
+
+=== Paso 2: el almacenamiento con SwiftData
+
+En el mismo fichero, debajo de la entidad:
+
+[source,swift]
+----
+/// Guarda las tareas en una base de datos de SwiftData (un fichero TaskApp.store).
+final class SwiftDataStorageProvider: StorageProvider { // <1>
+    /// Un solo almacén para toda la app, aunque la lista se cree varias veces.
+    static let shared = SwiftDataStorageProvider() // <2>
+
+    private let container: ModelContainer
+
+    private init() {
+        do {
+            container = try ModelContainer( // <3>
+                for: TaskEntity.self,
+                configurations: ModelConfiguration("TaskApp"))
+        } catch {
+            fatalError("No se ha podido abrir el almacén de SwiftData: \(error)") // <4>
+        }
+    }
+
+    private var context: ModelContext { container.mainContext } // <5>
+
+    func loadTasks() async throws -> [Task] {
+        let byPosition = FetchDescriptor<TaskEntity>(sortBy: [SortDescriptor(\.position)]) // <6>
+        return try context.fetch(byPosition).map(\.task)
+    }
+
+    func saveTasks(tasks: [Task]) async throws {
+        // Las entidades guardadas, por id, para saber cuáles cambian y cuáles sobran.
+        var stored: [UUID: TaskEntity] = [:] // <7>
+        for entity in try context.fetch(FetchDescriptor<TaskEntity>()) {
+            stored[entity.id] = entity
+        }
+
+        for (position, task) in tasks.enumerated() {
+            if let entity = stored.removeValue(forKey: task.id) {
+                entity.update(from: task, position: position) // <8>
+            } else {
+                context.insert(TaskEntity(task: task, position: position)) // <9>
+            }
+        }
+        // Las que quedan ya no están en la lista: se han borrado.
+        for entity in stored.values {
+            context.delete(entity) // <10>
+        }
+        try context.save() // <11>
+    }
+}
+#endif
+----
+<1> Cumple el mismo protocolo que `JSONStorageProvider`. Las firmas son las de la sesión 6: `loadTasks()` y `saveTasks(tasks:)`.
+<2> La lista se vuelve a crear cada vez que se elige «Tareas» en la barra lateral. Con un único almacenamiento compartido se abre la base de datos una sola vez.
+<3> El contenedor: qué se guarda (`TaskEntity`) y con qué nombre (`TaskApp.store`, en la carpeta Application Support de la app).
+<4> Si no se puede abrir la base de datos, la app no puede seguir: se para con un mensaje claro.
+<5> El contexto principal, el que se usa desde la interfaz.
+<6> Leer todas las entidades ordenadas por posición y convertir cada una en `Task`.
+<7> El ViewModel entrega la lista *completa*, como al JSON. Aquí hay que traducirla a cambios: qué entidades se actualizan, cuáles son nuevas y cuáles sobran.
+<8> Ya existía: se actualiza.
+<9> No existía: se inserta.
+<10> Estaba guardada pero ya no está en la lista: se borra.
+<11> Hasta `save()` los cambios están solo en memoria.
+
+[NOTE]
+====
+La primera vez la base de datos está vacía: `loadTasks()` devuelve `[]`, que no es un error, y la lista empieza vacía. Con JSON, en cambio, la primera vez no hay fichero, la lectura falla y se quedan las tareas de ejemplo. Cada alternativa conserva sus propias tareas: cambiar de almacenamiento no copia los datos de uno a otro.
+====
+
+=== Paso 3: las alternativas, en un tipo
+
+Fichero nuevo `Infrastructure/Persistence/StorageType.swift`:
+
+[source,swift]
+----
+/// Las alternativas de almacenamiento (XOR en el modelo de características):
+/// la app usa una y solo una. SwiftData solo aparece donde se puede compilar.
+enum StorageType: String, CaseIterable, Identifiable { // <1>
+    case json = "JSON"
+#if canImport(SwiftData)
+    case swiftData = "SwiftData" // <2>
+#endif
+
+    var id: String { rawValue }
+
+    /// El almacenamiento que corresponde a esta opción.
+    func makeProvider() -> StorageProvider { // <3>
+        switch self {
+        case .json:
+            return JSONStorageProvider()
+#if canImport(SwiftData)
+        case .swiftData:
+            return SwiftDataStorageProvider.shared
+#endif
+        }
+    }
+}
+----
+<1> Un `enum` es la forma natural de un XOR: un valor de este tipo es *exactamente una* de sus opciones. `CaseIterable` da la lista de opciones para el selector de Ajustes; `Identifiable`, el `id` que pide `ForEach`.
+<2> En Linux y Windows este caso no existe. El compilador ni siquiera permitiría escribir `.swiftData` allí.
+<3> El único sitio del código que sabe qué clase corresponde a cada opción. Al añadir una alternativa más, se añade un caso aquí y en el `enum`.
+
+=== Paso 4: la elección se guarda en AppConfig
+
+[source,swift]
+----
+import Foundation
+import Observation
+
+/// Feature flags en ejecución: qué características muestra la app y dónde guarda las tareas.
+/// Es configuración de la aplicación, no datos de las tareas. Cada valor se guarda en
+/// UserDefaults al cambiar, así que se conserva al cerrar y volver a abrir la app.
+@Observable
+final class AppConfig {
+    var showDueDates: Bool {
+        didSet { store(showDueDates, forKey: "showDueDates") }
+    }
+    var showPriorities: Bool {
+        didSet { store(showPriorities, forKey: "showPriorities") }
+    }
+    /// Dónde se guardan las tareas. En UserDefaults se guarda su nombre ("JSON", "SwiftData").
+    var storageType: StorageType { // <1>
+        didSet { store(storageType.rawValue, forKey: "storageType") }
+    }
+
+    @ObservationIgnored private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        showDueDates = defaults.object(forKey: "showDueDates") as? Bool ?? true
+        showPriorities = defaults.object(forKey: "showPriorities") as? Bool ?? true
+        storageType = StorageType(rawValue: defaults.string(forKey: "storageType") ?? "") ?? .json // <2>
+    }
+
+    private func store(_ value: Any, forKey key: String) { // <3>
+        defaults.set(value, forKey: key)
+        // En Linux y Windows, UserDefaults escribe en disco más tarde: lo forzamos ya.
+        defaults.synchronize()
+    }
+}
+----
+<1> UserDefaults no sabe guardar nuestro `enum`, pero sí un texto: se guarda su `rawValue`.
+<2> Al arrancar, el texto guardado se convierte de nuevo en `StorageType`. Si no hay nada, o el texto no corresponde a ninguna opción de esta plataforma, se usa JSON.
+<3> `store` recibe ahora `Any` en lugar de `Bool`: sirve para los flags y para el texto.
+
+=== Paso 5: quien crea la lista decide el almacenamiento
+
+Hasta ahora `TaskListView` creaba su ViewModel con el JSON por defecto. Ahora recibe el almacenamiento:
+
+[source,swift]
+----
+import SwiftUI
+
+struct TaskListView: View {
+    @State private var viewModel: TaskListViewModel // <1>
+    /// La configuración la crea la app y llega por el entorno: es la misma que edita Ajustes.
+    @Environment(AppConfig.self) private var config
+
+    /// Quien crea la lista decide dónde se guardan las tareas.
+    init(storageProvider: StorageProvider = JSONStorageProvider()) { // <2>
+        _viewModel = State(wrappedValue: TaskListViewModel(storageProvider: storageProvider)) // <3>
+    }
+
+    var body: some View { // <4>
+        NavigationStack {
+            List {
+                ForEach(viewModel.tasks) { task in
+                    taskRow(task: task)
+                }
+            }
+            .toolbar {
+                Button("Añadir tarea") {
+                    viewModel.addTask()
+                }
+            }
+            .navigationTitle("Tareas")
+        }
+    }
+
+    /// Una fila: enlace al detalle de la tarea, con menú contextual para borrarla.
+    private func taskRow(task: Task) -> some View {
+        NavigationLink(destination: TaskDetailView(task: binding(for: task))) {
+            TaskRowView(
+                task: task,
+                showDueDates: config.showDueDates,
+                showPriorities: config.showPriorities,
+                toggleCompletion: { viewModel.toggleCompletion(id: task.id) }
+            )
+            .contextMenu {
+                Button("Eliminar tarea") {
+                    viewModel.removeTask(id: task.id)
+                }
+            }
+        }
+    }
+
+    /// Un enlace (Binding) para que el detalle edite la tarea. No toca los datos:
+    /// leer y escribir se traducen a métodos del ViewModel.
+    private func binding(for task: Task) -> Binding<Task> {
+        Binding(
+            get: { viewModel.task(id: task.id) ?? task },
+            set: { viewModel.updateTask($0) }
+        )
+    }
+}
+----
+<1> Sin valor inicial: lo pone el `init`.
+<2> El valor por defecto mantiene funcionando las vistas previas y cualquier sitio que cree la lista sin argumentos.
+<3> `_viewModel` es el `State` que hay detrás de `viewModel`. SwiftUI usa este valor la primera vez que muestra la lista; mientras la lista siga en pantalla, conserva el mismo ViewModel.
+<4> El resto de la vista es igual que en la sesión 6: la lista no sabe qué almacenamiento hay detrás.
+
+La app lee la elección y se la pasa a la lista:
+
+[source,swift]
+----
+import SwiftUI
+
+@main
+struct TaskApp: App {
+    /// Una sola configuración para toda la app: la comparten Tareas y Ajustes.
+    @State private var config = AppConfig()
+    @State private var selection: String? = "tareas"
+
+    var body: some Scene {
+        WindowGroup {
+#if os(iOS)
+            TabView {
+                TaskListView(storageProvider: config.storageType.makeProvider()) // <1>
+                    // Las pestañas conservan su estado: al cambiar de almacenamiento se rehace la lista.
+                    .id(config.storageType) // <2>
+                    .tabItem { Label("Tareas", systemImage: "checklist") }
+                SettingsView()
+                    .tabItem { Label("Ajustes", systemImage: "gearshape") }
+            }
+            .environment(config)
+#else
+            NavigationSplitView {
+                List(selection: $selection) {
+                    NavigationLink(value: "tareas") {
+                        Label("Tareas", systemImage: "checklist")
+                    }
+                    NavigationLink(value: "ajustes") {
+                        Label("Ajustes", systemImage: "gearshape")
+                    }
+                }
+            } detail: {
+                switch selection {
+                case "tareas":
+                    // La lista se crea al elegir Tareas, con el almacenamiento elegido en Ajustes.
+                    TaskListView(storageProvider: config.storageType.makeProvider()) // <3>
+                case "ajustes":
+                    SettingsView()
+                default:
+                    Text("Elige una opción")
+                }
+            }
+            .environment(config)
+#endif
+        }
+    }
+}
+----
+<1> La app es quien conoce la configuración, así que es quien elige el almacenamiento: *inyección de dependencias*, como en la sesión 6.
+<2> En el iPhone las dos pestañas viven a la vez y la lista no se vuelve a crear sola. `.id(...)` le da una identidad que cambia con el almacenamiento: si cambia, SwiftUI la trata como una lista nueva.
+<3> En escritorio, al pasar de Ajustes a Tareas se crea una lista nueva, que ya usa la opción elegida.
+
+=== Paso 6: elegir en Ajustes
+
+[source,swift]
+----
+struct SettingsView: View {
+    @Environment(AppConfig.self) private var config
+
+    var body: some View {
+        @Bindable var config = config
+        Form {
+            Section(header: Text("Características")) {
+                Toggle("Mostrar fechas de vencimiento", isOn: $config.showDueDates)
+#if Prioridades
+                Toggle("Mostrar prioridades", isOn: $config.showPriorities)
+#endif
+            }
+#if canImport(SwiftData) // <1>
+            // Solo en Apple hay dónde elegir; en Linux y Windows las tareas van siempre en JSON.
+            Section(header: Text("Almacenamiento")) {
+                Picker("Guardar las tareas en", selection: $config.storageType) { // <2>
+                    ForEach(StorageType.allCases) { type in // <3>
+                        Text(type.rawValue).tag(type) // <4>
+                    }
+                }
+            }
+#endif
+        }
+        .navigationTitle("Ajustes")
+    }
+}
+----
+<1> Con una sola opción no hay nada que elegir: en Linux y Windows la sección no existe.
+<2> El `Picker` edita `storageType` directamente; `AppConfig` lo guarda en su `didSet`.
+<3> Las opciones salen del `enum`: si mañana hay una tercera alternativa, aparece sola.
+<4> `.tag(type)` dice qué valor corresponde a cada fila del selector.
+
+=== Paso 7: probarlo
+
+. Con JSON (la opción por defecto), marcar una tarea.
+. En Ajustes, elegir *SwiftData* y volver a Tareas: la lista está vacía.
+. Añadir dos tareas, marcar una y cambiar el título de la otra en el detalle.
+. Cerrar la app (⌘Q) y volver a abrirla: sigue en SwiftData, con esas dos tareas.
+. Borrar una con el menú contextual. En Ajustes, volver a *JSON*: aparecen las tareas de JSON, con la que se marcó en el primer paso.
+
+En Linux y Windows, `swift run TaskApp` sigue funcionando como en la sesión 6, sin la sección «Almacenamiento».
+
+[TIP]
+====
+*Ver qué hay dentro de la base de datos.* En macOS, la app guarda en su contenedor. Desde el Terminal:
+
+[source,sh]
+----
+cd ~/Library/Containers/es.ual.TaskApp/Data/Library/Application\ Support
+sqlite3 TaskApp.store 'select ZPOSITION, ZTITLE, ZISCOMPLETED from ZTASKENTITY order by ZPOSITION;'
+----
+
+Cada `TaskEntity` es una fila de la tabla `ZTASKENTITY`, y cada propiedad una columna con el prefijo `Z`. Son nombres que pone Core Data, que es quien guarda por debajo.
+====
+
+== Actividad: SwiftData en BookApp (1 h 45 min)
+
+=== Qué hay que hacer
+
+. *`BookEntity`* con `@Model`, que convierte de y a vuestro modelo de libro, y guarda la posición en la lista.
+. *`SwiftDataBookStorageProvider`* que cumple vuestro `BookStorageProvider` de la sesión 6.
+. *Un `enum` con las alternativas* (JSON y SwiftData) y la función que crea el almacenamiento de cada una.
+. *La elección en la configuración*, guardada en `UserDefaults`, y un selector en Ajustes.
+. *Todo lo de SwiftData dentro de `#if canImport(SwiftData)`*, para que el proyecto siga compilando en Linux y Windows.
+. *El modelo de características* de BookApp actualizado: «Persistencia» con su grupo alternativo.
+
+[NOTE]
+====
+*En equipos con distintos sistemas:* quien tenga Mac implementa y prueba SwiftData. Quien trabaje en Linux o Windows comprueba que, con esos cambios, `swift run` sigue compilando y guardando en JSON, sin la sección «Almacenamiento» en Ajustes. Las dos comprobaciones son parte del entregable.
+====
+
+=== Comprobad vuestro diseño
+
+* ¿Qué ficheros habéis cambiado para añadir SwiftData? ¿Ha cambiado el ViewModel del listado? ¿Por qué no?
+* ¿Por qué hay dos modelos (`Book` y `BookEntity`) y no uno?
+* ¿Qué pasa si en un Mac se elige SwiftData y después se abre el mismo proyecto en Linux?
+* ¿Dónde está el único sitio del código que sabe qué clase corresponde a cada alternativa?
+* Si mañana añadierais una tercera alternativa (por ejemplo, guardar en iCloud), ¿qué tendríais que tocar?
+
+== Entregable y criterios de revisión
+
+* El proyecto de BookApp con las dos alternativas de persistencia.
+* Dos capturas en macOS: Ajustes con SwiftData elegido y el listado *después de reiniciar la app*.
+* Una captura o la salida del terminal de Linux o Windows con la app compilada y funcionando en JSON.
+* El diagrama de características con el grupo alternativo de «Persistencia».
+
+[cols="1,3",options="header"]
+|===
+| Qué se evalúa | Qué debéis demostrar
+
+| *Alternativa nueva*
+| SwiftData guarda, edita, borra y conserva el orden de los libros al reiniciar.
+
+| *Sin tocar lo que funcionaba*
+| El ViewModel del listado solo conoce el protocolo; no se ha cambiado para añadir SwiftData.
+
+| *XOR*
+| Se usa una sola alternativa a la vez, elegida en Ajustes y conservada al reiniciar.
+
+| *Multiplataforma*
+| En Linux y Windows el proyecto compila sin SwiftData y guarda en JSON.
+|===
