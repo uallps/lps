@@ -10,4 +10,5 @@
 ** xref:session-4.adoc[Sesión 4: Un proyecto, varios productos y feature flags]
 ** xref:session-5.adoc[Sesión 5: Navegación, paso de datos y Git Flow]
 ** xref:session-6.adoc[Sesión 6: Persistencia, ajustes compartidos y tema]
-** xref:session-7.adoc[Sesión 7: SwiftData, una alternativa más de persistencia]
+** xref:session-7.adoc[Sesión 7: SwiftData y plugins de datos]
+** xref:session-8.adoc[Sesión 8: Plugins de vista]

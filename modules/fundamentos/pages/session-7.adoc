@@ -1,4 +1,4 @@
-= Sesión 7: SwiftData, una alternativa más de persistencia
+= Sesión 7: SwiftData y plugins de datos
 :lang: es
 :toc-title: Índice
 :figure-caption: Figura
@@ -9,7 +9,7 @@
 :source-highlighter: highlight.js
 :icons: font
 
-En la sesión 6 las tareas se guardaron en un fichero JSON detrás del protocolo `StorageProvider`. En esta sesión la línea de productos *evoluciona*: el punto de variación «Persistencia» recibe una alternativa nueva, *SwiftData*, la base de datos de Apple. El ViewModel y las vistas de la lista no cambian. SwiftData solo existe en los sistemas de Apple, así que veremos cómo una alternativa puede estar disponible en unas plataformas y no en otras.
+En la sesión 6 las tareas se guardaron en un fichero JSON detrás del protocolo `StorageProvider`. En esta sesión la línea de productos *evoluciona*: el punto de variación «Persistencia» recibe una alternativa nueva, *SwiftData*, la base de datos de Apple. El ViewModel y las vistas de la lista no cambian. SwiftData solo existe en los sistemas de Apple, así que veremos cómo una alternativa puede estar disponible en unas plataformas y no en otras. En la segunda parte, la fecha de vencimiento deja de ser una propiedad de `Task` y pasa a ser un *plugin* con sus propios datos, y usamos el patrón *observador* para que el plugin se entere de que se borra una tarea sin que el ViewModel sepa que existe.
 
 [NOTE]
 ====
@@ -23,6 +23,8 @@ En la sesión 6 las tareas se guardaron en un fichero JSON detrás del protocolo
 * Guardar y leer con SwiftData: `ModelContainer`, `ModelContext`, `FetchDescriptor`, `insert`, `delete` y `save`.
 * Compilar código solo donde existe una biblioteca, con `#if canImport(...)`.
 * Elegir la alternativa en ejecución (Ajustes) y conservar la elección.
+* Sacar una característica del núcleo a un *plugin* con sus propios datos, almacenamiento y vistas.
+* Avisar a los plugins de lo que pasa en el núcleo con un registro (*Singleton*) y el patrón *observador*.
 ====
 
 Al terminar, en macOS se elige en Ajustes dónde se guardan las tareas; cada almacenamiento conserva sus propias tareas. En Linux y Windows la app es la misma que en la sesión 6 y guarda siempre en JSON:
@@ -39,7 +41,7 @@ a| .Ajustes en Linux: sin elección, siempre JSON
 image::s7-linux-ajustes.png[Ajustes en Linux, sin la sección Almacenamiento]
 |===
 
-== Teoría (30 min)
+== Teoría (40 min)
 
 === La línea de productos evoluciona
 
@@ -144,7 +146,89 @@ Es lo mismo que en la sesión 4 con las prioridades (trait o target en compilaci
 
 Por eso hay *dos modelos*: `Task`, el de la app, igual que en la sesión 6, y `TaskEntity`, el de la base de datos, que solo conoce el almacenamiento de SwiftData. Este convierte de uno a otro al guardar y al leer. Es un patrón muy común: la base de datos no impone su forma al resto de la aplicación.
 
-== Demostración: TaskApp con SwiftData (1 h 15 min)
+=== Plugins: características que el núcleo no conoce
+
+Hasta ahora la fecha de vencimiento era una propiedad de `Task`: el modelo, la fila y el detalle sabían que existía. Si mañana añadimos etiquetas, recordatorios o adjuntos, cada uno obligaría a tocar otra vez el núcleo. Un *plugin* le da la vuelta: la característica vive en su propia carpeta (`Features/DueDate/`) con *sus* datos, *su* almacenamiento y *sus* vistas, y el núcleo no sabe cuál es.
+
+[cols="1,3",options="header"]
+|===
+| Pieza | Papel
+
+| `FeaturePlugin`
+| El protocolo que cumple todo plugin. De momento, solo un nombre.
+
+| `DataPlugin`
+| Un plugin con datos propios ligados a las tareas. Quiere enterarse cuando se borra una tarea.
+
+| `PluginRegistry`
+| El registro: guarda los plugins y les avisa. Hay uno solo para toda la app (*Singleton*: `PluginRegistry.shared`).
+
+| `DueDatePlugin`
+| El primer plugin: las fechas de vencimiento, en su propio fichero `due-dates.json`.
+|===
+
+[plantuml]
+----
+@startuml
+skinparam monochrome true
+hide empty members
+
+interface FeaturePlugin {
+  name: String
+}
+interface DataPlugin {
+  willDeleteTask(task)
+  didDeleteTask(id)
+}
+class PluginRegistry <<Singleton>> {
+  {static} shared
+  plugins: [FeaturePlugin]
+  register(plugin)
+  notifyTaskWillBeDeleted(task)
+  notifyTaskDidDelete(id)
+}
+class DueDatePlugin {
+  dueDates: [TaskDueDate]
+  dueDate(for:)
+  setDueDate(_:for:)
+}
+class TaskListViewModel
+
+FeaturePlugin <|-- DataPlugin
+DataPlugin <|.. DueDatePlugin
+PluginRegistry o-- "*" FeaturePlugin
+TaskListViewModel ..> PluginRegistry : avisa al borrar
+@enduml
+----
+
+=== El patrón observador
+
+Cuando se borra una tarea, su fecha tiene que desaparecer también, o el fichero del plugin se llenaría de fechas de tareas que ya no existen. Pero el ViewModel *no puede* llamar a `DueDatePlugin`: dejaría de ser un núcleo que no conoce las características. La solución es el patrón *observador*: los interesados se apuntan a una lista (`register`) y, cuando ocurre el suceso, alguien recorre la lista y avisa a todos.
+
+[plantuml]
+----
+@startuml
+skinparam monochrome true
+actor Usuario
+participant "TaskListViewModel" as VM
+participant "PluginRegistry" as R
+participant "DueDatePlugin" as P
+
+Usuario -> VM : Eliminar tarea
+VM -> R : notifyTaskWillBeDeleted(task)
+R -> P : willDeleteTask(task)
+P -> P : setDueDate(nil, for: task.id)
+VM -> VM : tasks.removeAll { … }
+VM -> R : notifyTaskDidDelete(id:)
+R -> P : didDeleteTask(id:)
+@enduml
+----
+
+* *Antes* de borrar (`willDeleteTask`) el plugin todavía puede consultar la tarea, por ejemplo su título.
+* *Después* (`didDeleteTask`) ya solo queda el `id`: sirve para registrar lo que ha pasado o limpiar otras cosas.
+* El ViewModel solo conoce el registro. Un segundo plugin de datos recibiría los mismos avisos sin cambiar una línea del ViewModel: *abierto para extensión, cerrado para modificación*.
+
+== Demostración, parte 1: TaskApp con SwiftData (45 min)
 
 Partimos de la sesión 6. Los ficheros nuevos van en `Infrastructure/Persistence/`. Como el proyecto de Xcode usa carpetas sincronizadas, basta con crear los ficheros en esa carpeta.
 
@@ -531,7 +615,558 @@ sqlite3 TaskApp.store 'select ZPOSITION, ZTITLE, ZISCOMPLETED from ZTASKENTITY o
 Cada `TaskEntity` es una fila de la tabla `ZTASKENTITY`, y cada propiedad una columna con el prefijo `Z`. Son nombres que pone Core Data, que es quien guarda por debajo.
 ====
 
-== Actividad: SwiftData en BookApp (1 h 45 min)
+== Demostración, parte 2: la fecha de vencimiento como plugin de datos (45 min)
+
+Seguimos con el proyecto de la parte 1. Los ficheros nuevos van en `Infrastructure/Plugins/` y en `Features/DueDate/` (con sus carpetas `Models/`, `Storage/` y `Views/`).
+
+=== Paso 8: los protocolos y el registro
+
+`Infrastructure/Plugins/FeaturePlugin.swift`:
+
+[source,swift]
+----
+/// Lo que tiene todo plugin: una característica que se añade a la app sin que el
+/// núcleo (modelo, ViewModel y vistas de la lista) sepa cuál es.
+protocol FeaturePlugin: AnyObject { // <1>
+    /// Nombre del plugin, para los mensajes.
+    var name: String { get }
+}
+----
+<1> `AnyObject`: solo las *clases* pueden ser plugins. El registro guarda *el mismo* objeto que usa la app, no una copia, y puede compararlos con `===`.
+
+`Infrastructure/Plugins/DataPlugin.swift`:
+
+[source,swift]
+----
+import Foundation
+
+/// Plugin con datos propios ligados a las tareas. El registro le avisa cuando se borra
+/// una tarea, para que borre también sus datos (patrón observador).
+protocol DataPlugin: FeaturePlugin { // <1>
+    /// Antes de borrar la tarea: todavía se puede consultar.
+    func willDeleteTask(_ task: Task) // <2>
+    /// Después de borrarla: ya solo queda su id.
+    func didDeleteTask(id: UUID)
+}
+----
+<1> Un protocolo que *hereda* de otro: todo `DataPlugin` es también un `FeaturePlugin`.
+<2> Los nombres `will…` / `did…` («va a» / «ha») son la convención de Apple para avisar antes y después de un suceso.
+
+`Infrastructure/Plugins/PluginRegistry.swift`:
+
+[source,swift]
+----
+import Foundation
+
+/// Registro de plugins. El núcleo habla con el registro, nunca con un plugin concreto.
+final class PluginRegistry {
+    /// Un único registro para toda la app (patrón Singleton).
+    static let shared = PluginRegistry() // <1>
+
+    /// Los plugins registrados, en el orden en que se registraron.
+    private(set) var plugins: [FeaturePlugin] = []
+
+    private init() {} // <2>
+
+    /// Añade un plugin. Registrar dos veces el mismo no hace nada.
+    func register(_ plugin: FeaturePlugin) {
+        guard !plugins.contains(where: { $0 === plugin }) else { return } // <3>
+        plugins.append(plugin)
+        print("Plugin registrado: \(plugin.name)")
+    }
+
+    /// Los plugins que quieren saber cuándo se borra una tarea.
+    private var dataPlugins: [DataPlugin] {
+        plugins.compactMap { $0 as? DataPlugin } // <4>
+    }
+
+    /// Avisa a los plugins de datos de que una tarea se va a borrar.
+    func notifyTaskWillBeDeleted(_ task: Task) {
+        for plugin in dataPlugins { // <5>
+            plugin.willDeleteTask(task)
+        }
+    }
+
+    /// Avisa a los plugins de datos de que una tarea se ha borrado.
+    func notifyTaskDidDelete(id: UUID) {
+        for plugin in dataPlugins {
+            plugin.didDeleteTask(id: id)
+        }
+    }
+}
+----
+<1> *Singleton*: `PluginRegistry.shared` es el único registro. Cualquier parte de la app lo encuentra sin que se lo pasen.
+<2> El `init` privado impide crear otro registro por error.
+<3> `===` compara *identidad*: si es exactamente el mismo objeto.
+<4> `as? DataPlugin` se queda con los plugins que cumplen ese protocolo y descarta los demás.
+<5> El observador: recorrer la lista de interesados y avisar a cada uno.
+
+=== Paso 9: los datos y el almacenamiento del plugin
+
+`Features/DueDate/Models/TaskDueDate.swift`:
+
+[source,swift]
+----
+import Foundation
+
+/// La fecha de vencimiento de una tarea. Es un dato del plugin, no de `Task`:
+/// se une a la tarea por su id.
+struct TaskDueDate: Codable {
+    let taskID: UUID // <1>
+    var date: Date
+}
+----
+<1> La relación con la tarea es su `id`, como una clave ajena en una base de datos. La tarea no sabe que tiene fecha.
+
+`Features/DueDate/Storage/DueDateStorageProvider.swift`:
+
+[source,swift]
+----
+import Foundation
+
+/// Dónde guarda el plugin sus fechas. Mismo patrón que `StorageProvider`.
+protocol DueDateStorageProvider { // <1>
+    func loadDueDates() async throws -> [TaskDueDate]
+    func saveDueDates(_ dueDates: [TaskDueDate]) async throws
+}
+
+/// Guarda las fechas en su propio fichero, due-dates.json, junto a tasks.json.
+final class JSONDueDateStorageProvider: DueDateStorageProvider {
+    private let fileURL: URL
+
+    init(filename: String = "due-dates.json") { // <2>
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        fileURL = documents.appendingPathComponent(filename)
+    }
+
+    func loadDueDates() async throws -> [TaskDueDate] {
+        let data = try Data(contentsOf: fileURL)
+        return try JSONDecoder().decode([TaskDueDate].self, from: data)
+    }
+
+    func saveDueDates(_ dueDates: [TaskDueDate]) async throws {
+        let data = try JSONEncoder().encode(dueDates)
+        try FileManager.default.createDirectory(
+            at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: fileURL)
+    }
+}
+----
+<1> El mismo patrón que la sesión 6, ahora *dentro* de la característica: el plugin no depende del almacenamiento de las tareas.
+<2> Un fichero propio. Se guarda en JSON tanto si las tareas van en JSON como en SwiftData, y funciona igual en los tres sistemas.
+
+=== Paso 10: el plugin
+
+`Features/DueDate/DueDatePlugin.swift`:
+
+[source,swift]
+----
+import Foundation
+import Observation
+
+/// Plugin de fechas de vencimiento. Guarda la fecha de cada tarea en su propio fichero
+/// y, como plugin de datos, la borra cuando se borra la tarea.
+@Observable // <1>
+final class DueDatePlugin: DataPlugin {
+    let name = "Fechas de vencimiento"
+
+    /// Las fechas guardadas. Cada cambio se guarda.
+    private(set) var dueDates: [TaskDueDate] = [] {
+        didSet { save() } // <2>
+    }
+
+    @ObservationIgnored private let storageProvider: DueDateStorageProvider
+    @ObservationIgnored private var loaded = false
+
+    init(storageProvider: DueDateStorageProvider = JSONDueDateStorageProvider()) {
+        self.storageProvider = storageProvider
+        _Concurrency.Task { await loadDueDates() }
+    }
+
+    /// Carga las fechas guardadas, solo la primera vez. Si no hay fichero, no hay fechas.
+    func loadDueDates() async {
+        guard !loaded else { return }
+        loaded = true
+        do {
+            dueDates = try await storageProvider.loadDueDates()
+        } catch {
+            print("No se han cargado fechas: \(error)")
+        }
+    }
+
+    /// La fecha de una tarea, si tiene.
+    func dueDate(for taskID: UUID) -> Date? {
+        dueDates.first { $0.taskID == taskID }?.date
+    }
+
+    /// Pone o quita (nil) la fecha de una tarea.
+    func setDueDate(_ date: Date?, for taskID: UUID) {
+        var updated = dueDates.filter { $0.taskID != taskID }
+        if let date {
+            updated.append(TaskDueDate(taskID: taskID, date: date))
+        }
+        dueDates = updated  // un solo cambio: se guarda una vez // <3>
+    }
+
+    // MARK: - DataPlugin: el registro nos avisa al borrar una tarea
+
+    func willDeleteTask(_ task: Task) { // <4>
+        guard dueDate(for: task.id) != nil else { return }
+        setDueDate(nil, for: task.id)
+        print("\(name): borrada la fecha de «\(task.title)»")
+    }
+
+    func didDeleteTask(id: UUID) {
+        print("\(name): la tarea \(id) ya no existe")
+    }
+
+    private func save() {
+        let dueDates = dueDates
+        _Concurrency.Task {
+            do {
+                try await storageProvider.saveDueDates(dueDates)
+            } catch {
+                print("No se han guardado las fechas: \(error)")
+            }
+        }
+    }
+}
+----
+<1> El plugin es `@Observable`: cuando cambia una fecha, las vistas que la muestran se redibujan.
+<2> Como el ViewModel en la sesión 6: cada cambio se guarda en su `didSet`.
+<3> Se prepara la lista nueva en una variable y se asigna una vez. Si se quitara y se añadiera directamente sobre `dueDates`, el `didSet` se ejecutaría (y guardaría) dos veces.
+<4> La reacción al aviso: si la tarea tenía fecha, se borra. El plugin no sabe *quién* ha borrado la tarea, ni le importa.
+
+=== Paso 11: las vistas del plugin
+
+`Features/DueDate/Views/DueDateRowView.swift`:
+
+[source,swift]
+----
+import SwiftUI
+
+/// La fecha de vencimiento en la fila de una tarea (nada, si no tiene).
+/// Recibe el valor, no el plugin: es una vista sencilla.
+struct DueDateRowView: View {
+    let date: Date? // <1>
+
+    var body: some View {
+        if let date {
+            Text("Vence: \(date.formatted(date: .abbreviated, time: .shortened))")
+                .taskCaption() // <2>
+        }
+    }
+}
+----
+<1> La vista recibe *la fecha*, no el plugin. Quien la crea se encarga de preguntar al plugin.
+<2> El estilo del tema de la sesión 6: el plugin se ve igual que el resto de la app.
+
+`Features/DueDate/Views/DueDateDetailView.swift`:
+
+[source,swift]
+----
+import SwiftUI
+
+/// La fecha de vencimiento en el detalle: un interruptor para ponerla o quitarla
+/// y, si la tiene, el selector de fecha. Edita la fecha a través de un Binding.
+struct DueDateDetailView: View {
+    @Binding var dueDate: Date? // <1>
+
+    var body: some View {
+        Toggle("Fecha de vencimiento", isOn: Binding( // <2>
+            get: { dueDate != nil },
+            set: { dueDate = $0 ? Date() : nil }
+        ))
+        if let date = dueDate {
+            DatePicker("Vence", selection: Binding( // <3>
+                get: { date },
+                set: { dueDate = $0 }
+            ))
+        }
+    }
+}
+----
+<1> Como el detalle de la sesión 5: un `@Binding` para leer y cambiar un valor que vive en otro sitio (aquí, en el plugin).
+<2> Un `Binding` hecho a mano: el interruptor está activado si hay fecha; activarlo pone la de ahora y desactivarlo la quita.
+<3> El selector solo aparece si la tarea tiene fecha.
+
+[NOTE]
+====
+*¿Por qué las vistas no reciben el plugin?* Una vista que guarda un objeto `@Observable` en una propiedad se redibuja por su cuenta cuando cambia. En SwiftUI de Apple funcionaría igual; en SwiftOpenUI con Windows, esas vistas dentro de una fila de `List` quedan sin tamaño. Pasar valores y `Binding` es además la forma más sencilla de escribir vistas: no saben de dónde vienen los datos.
+====
+
+=== Paso 12: el núcleo deja de tener la fecha
+
+La tarea pierde `dueDate`:
+
+[source,swift]
+----
+import Foundation
+
+/// Codable: la tarea se puede guardar y leer en JSON.
+/// La fecha de vencimiento ya no está aquí: es un dato del plugin DueDate.
+struct Task: Identifiable, Codable {
+    var id = UUID()
+    var title: String
+    var isCompleted: Bool = false
+    var priority: Priority?
+}
+----
+
+`TaskEntity` (parte 1, paso 1) también: se quitan `var dueDate: Date?`, `dueDate = task.dueDate` en el `init` y en `update(from:position:)`, y `dueDate: dueDate` en la propiedad `task`. Y en el ViewModel, la primera tarea de ejemplo queda como `Task(title: "Preparar clase", priority: .high)`.
+
+[NOTE]
+====
+Los ficheros `tasks.json` de la sesión 6 siguen leyéndose: `JSONDecoder` ignora la clave `dueDate` que ya no existe en `Task`. Esas fechas antiguas no pasan al plugin; habría que *migrarlas* con un pequeño programa, como se hace en las aplicaciones reales cuando cambia el modelo.
+====
+
+El ViewModel avisa al registro al borrar (es el único cambio del ViewModel):
+
+[source,swift]
+----
+    /// Borra una tarea. El ViewModel no sabe qué plugins hay: avisa al registro
+    /// antes y después, y el registro avisa a cada plugin de datos (observador).
+    func removeTask(id: UUID) {
+        guard let task = task(id: id) else { return }
+        PluginRegistry.shared.notifyTaskWillBeDeleted(task) // <1>
+        tasks.removeAll { $0.id == id }
+        PluginRegistry.shared.notifyTaskDidDelete(id: id) // <2>
+    }
+----
+<1> Antes de borrar, con la tarea completa.
+<2> Después, solo con el `id`.
+
+=== Paso 13: crear, registrar y mostrar el plugin
+
+La app crea el plugin una vez, lo registra y lo pone en el entorno:
+
+[source,swift]
+----
+import SwiftUI
+
+@main
+struct TaskApp: App {
+    /// Una sola configuración para toda la app: la comparten Tareas y Ajustes.
+    @State private var config = AppConfig()
+    @State private var selection: String? = "tareas"
+    @State private var dueDates: DueDatePlugin // <1>
+
+    /// Los plugins se crean y se registran una sola vez, al arrancar la app.
+    init() {
+        let dueDates = DueDatePlugin()
+        PluginRegistry.shared.register(dueDates) // <2>
+        _dueDates = State(wrappedValue: dueDates)
+    }
+
+    var body: some Scene {
+        WindowGroup {
+#if os(iOS)
+            TabView {
+                TaskListView(storageProvider: config.storageType.makeProvider())
+                    // Las pestañas conservan su estado: al cambiar de almacenamiento se rehace la lista.
+                    .id(config.storageType)
+                    .tabItem { Label("Tareas", systemImage: "checklist") }
+                SettingsView()
+                    .tabItem { Label("Ajustes", systemImage: "gearshape") }
+            }
+            .environment(config)
+            .environment(dueDates) // <3>
+#else
+            NavigationSplitView {
+                List(selection: $selection) {
+                    NavigationLink(value: "tareas") {
+                        Label("Tareas", systemImage: "checklist")
+                    }
+                    NavigationLink(value: "ajustes") {
+                        Label("Ajustes", systemImage: "gearshape")
+                    }
+                }
+            } detail: {
+                switch selection {
+                case "tareas":
+                    // La lista se crea al elegir Tareas, con el almacenamiento elegido en Ajustes.
+                    TaskListView(storageProvider: config.storageType.makeProvider())
+                case "ajustes":
+                    SettingsView()
+                default:
+                    Text("Elige una opción")
+                }
+            }
+            .environment(config)
+            .environment(dueDates)
+#endif
+        }
+    }
+}
+----
+<1> El plugin es un objeto `@Observable` que vive lo que vive la app, como la configuración.
+<2> Registrarlo es lo que hace que reciba los avisos al borrar. Sin esta línea, el plugin funcionaría pero sus fechas se quedarían huérfanas.
+<3> En el entorno, para que la lista lo encuentre.
+
+La lista lo pide al entorno y se lo pasa a la fila y al detalle:
+
+[source,swift]
+----
+import SwiftUI
+
+struct TaskListView: View {
+    @State private var viewModel: TaskListViewModel
+    /// La configuración la crea la app y llega por el entorno: es la misma que edita Ajustes.
+    @Environment(AppConfig.self) private var config
+    /// El plugin de fechas también llega por el entorno. La lista le pide la fecha de cada
+    /// tarea y se la pasa a la fila (el valor) y al detalle (un Binding).
+    @Environment(DueDatePlugin.self) private var dueDates // <1>
+
+    /// Quien crea la lista decide dónde se guardan las tareas.
+    init(storageProvider: StorageProvider = JSONStorageProvider()) {
+        _viewModel = State(wrappedValue: TaskListViewModel(storageProvider: storageProvider))
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(viewModel.tasks) { task in
+                    taskRow(task: task)
+                }
+            }
+            .toolbar {
+                Button("Añadir tarea") {
+                    viewModel.addTask()
+                }
+            }
+            .navigationTitle("Tareas")
+        }
+    }
+
+    /// Una fila: enlace al detalle de la tarea, con menú contextual para borrarla.
+    private func taskRow(task: Task) -> some View {
+        NavigationLink(destination: TaskDetailView(task: binding(for: task), dueDate: dueDateBinding(for: task))) { // <2>
+            TaskRowView(
+                task: task,
+                dueDate: dueDates.dueDate(for: task.id), // <3>
+                showDueDates: config.showDueDates,
+                showPriorities: config.showPriorities,
+                toggleCompletion: { viewModel.toggleCompletion(id: task.id) }
+            )
+            .contextMenu {
+                Button("Eliminar tarea") {
+                    viewModel.removeTask(id: task.id)
+                }
+            }
+        }
+    }
+
+    /// Un enlace (Binding) para que el detalle edite la tarea. No toca los datos:
+    /// leer y escribir se traducen a métodos del ViewModel.
+    private func binding(for task: Task) -> Binding<Task> {
+        Binding(
+            get: { viewModel.task(id: task.id) ?? task },
+            set: { viewModel.updateTask($0) }
+        )
+    }
+
+    /// Lo mismo para la fecha: leer y escribir se traducen a métodos del plugin.
+    private func dueDateBinding(for task: Task) -> Binding<Date?> { // <4>
+        Binding(
+            get: { dueDates.dueDate(for: task.id) },
+            set: { dueDates.setDueDate($0, for: task.id) }
+        )
+    }
+}
+----
+<1> Igual que `AppConfig` en la sesión 6: `@Environment(Tipo.self)`.
+<2> El detalle recibe dos enlaces: uno a la tarea (ViewModel) y otro a su fecha (plugin).
+<3> La fila recibe solo el valor de la fecha.
+<4> El mismo truco que `binding(for:)`: un `Binding` cuyo `get` y `set` llaman al plugin.
+
+La fila y el detalle usan las vistas del plugin:
+
+[source,swift]
+----
+import SwiftUI
+
+/// Fila de una tarea. No conoce el ViewModel: recibe los flags y la acción.
+/// Sí conoce la vista del plugin de fechas (acoplamiento que la sesión 8 quita).
+struct TaskRowView: View {
+    let task: Task
+    let dueDate: Date? // <1>
+    let showDueDates: Bool
+    let showPriorities: Bool
+    let toggleCompletion: () -> Void
+
+    var body: some View {
+        HStack {
+            Button(action: toggleCompletion) {
+                Image(systemName: task.isCompleted ? "checkmark.circle.fill" : "circle")
+                    .foregroundColor(.taskAccent)
+            }
+            .buttonStyle(.plain)
+            VStack(alignment: .leading) {
+                Text(task.title)
+                    .strikethrough(task.isCompleted)
+                if showDueDates {
+                    DueDateRowView(date: dueDate) // <2>
+                }
+#if Prioridades
+                if showPriorities, let priority = task.priority {
+                    Text("Prioridad: \(priority.rawValue)")
+                        .taskCaption(color: priority.color)
+                }
+#endif
+            }
+        }
+    }
+}
+----
+<1> La fila recibe la fecha de la tarea.
+<2> Y crea la vista concreta del plugin.
+
+[source,swift]
+----
+import SwiftUI
+
+/// Detalle de una tarea. Recibe un enlace (@Binding) a la tarea de la lista:
+/// lo que se edita aquí cambia la tarea del ViewModel, sin copias.
+/// La fecha la edita la vista del plugin de fechas, que el detalle conoce directamente.
+struct TaskDetailView: View {
+    @Binding var task: Task
+    @Binding var dueDate: Date?
+
+    var body: some View {
+        Form {
+            TextField("Título de la tarea", text: $task.title)
+            Toggle("Completada", isOn: $task.isCompleted)
+            DueDateDetailView(dueDate: $dueDate) // <1>
+        }
+        .navigationTitle(task.title)
+    }
+}
+----
+<1> El detalle también conoce el plugin de fechas.
+
+[IMPORTANT]
+====
+*Los datos ya están desacoplados, las vistas todavía no.* El ViewModel no sabe nada de fechas: avisa al registro. Pero `TaskListView` nombra `DueDatePlugin`, y `TaskRowView` y `TaskDetailView` reciben una fecha y crean `DueDateRowView` y `DueDateDetailView`. Un segundo plugin con vistas obligaría a tocar las tres. La sesión 8 resuelve esto con plugins de *vista*.
+====
+
+=== Paso 14: probarlo
+
+. Abrir «Revisar prácticas» y activar *Fecha de vencimiento*: aparece el selector. Volver: la fila muestra «Vence: …».
+. Comprobar que `due-dates.json` tiene una entrada con el `id` de la tarea.
+. Cerrar y abrir la app: la fecha sigue.
+. Borrar «Revisar prácticas» con el menú contextual: `due-dates.json` queda en `[]`, y en la consola de Xcode aparecen los dos avisos del plugin.
+
+[cols="1,1",frame=none,grid=none]
+|===
+a| .El detalle con la vista del plugin (macOS)
+image::s7-macos-detalle-fecha.png[Detalle de Revisar prácticas en macOS con Fecha de vencimiento activada y el selector de fecha]
+a| .La fila muestra la fecha del plugin (macOS)
+image::s7-macos-lista-fecha.png[Lista de tareas en macOS con la fecha de vencimiento en Revisar prácticas]
+|===
+
+En macOS, con el sandbox de la app, los ficheros están en `~/Library/Containers/es.ual.TaskApp/Data/Documents/`; en Linux y Windows, en la carpeta Documentos del usuario.
+
+== Actividad: SwiftData y un plugin de datos en BookApp (1 h 30 min)
 
 === Qué hay que hacer
 
@@ -541,6 +1176,7 @@ Cada `TaskEntity` es una fila de la tabla `ZTASKENTITY`, y cada propiedad una co
 . *La elección en la configuración*, guardada en `UserDefaults`, y un selector en Ajustes.
 . *Todo lo de SwiftData dentro de `#if canImport(SwiftData)`*, para que el proyecto siga compilando en Linux y Windows.
 . *El modelo de características* de BookApp actualizado: «Persistencia» con su grupo alternativo.
+. *Un plugin de datos:* cada integrante saca del modelo `Book` el dato de una de sus características (por ejemplo, la valoración o las notas de lectura) a un plugin con su propio fichero, lo registra en `PluginRegistry` y comprueba que al borrar un libro su dato también se borra.
 
 [NOTE]
 ====
@@ -554,6 +1190,8 @@ Cada `TaskEntity` es una fila de la tabla `ZTASKENTITY`, y cada propiedad una co
 * ¿Qué pasa si en un Mac se elige SwiftData y después se abre el mismo proyecto en Linux?
 * ¿Dónde está el único sitio del código que sabe qué clase corresponde a cada alternativa?
 * Si mañana añadierais una tercera alternativa (por ejemplo, guardar en iCloud), ¿qué tendríais que tocar?
+* ¿Qué pasaría con los datos de vuestro plugin si olvidarais registrarlo?
+* ¿Qué vistas de BookApp nombran todavía vuestro plugin? (Las quitaremos en la sesión 8.)
 
 == Entregable y criterios de revisión
 
@@ -561,6 +1199,7 @@ Cada `TaskEntity` es una fila de la tabla `ZTASKENTITY`, y cada propiedad una co
 * Dos capturas en macOS: Ajustes con SwiftData elegido y el listado *después de reiniciar la app*.
 * Una captura o la salida del terminal de Linux o Windows con la app compilada y funcionando en JSON.
 * El diagrama de características con el grupo alternativo de «Persistencia».
+* Por integrante: el plugin de datos, y el contenido de su fichero antes y después de borrar un libro.
 
 [cols="1,3",options="header"]
 |===
@@ -577,4 +1216,7 @@ Cada `TaskEntity` es una fila de la tabla `ZTASKENTITY`, y cada propiedad una co
 
 | *Multiplataforma*
 | En Linux y Windows el proyecto compila sin SwiftData y guarda en JSON.
+
+| *Plugin de datos*
+| El modelo `Book` ya no tiene ese dato; el plugin lo guarda aparte y lo borra al recibir el aviso del registro.
 |===

@@ -1,0 +1,656 @@
+= Sesión 8: Plugins de vista
+:lang: es
+:toc-title: Índice
+:figure-caption: Figura
+:table-caption: Tabla
+:example-caption: Ejemplo
+:toc: left
+:toclevels: 3
+:source-highlighter: highlight.js
+:icons: font
+
+En la sesión 7 la fecha de vencimiento salió de `Task` y pasó a ser un *plugin de datos*: el ViewModel ya no sabe que existe y el registro le avisa al borrar una tarea. Pero las vistas siguen acopladas: la lista, la fila, el detalle y Ajustes nombran el plugin de fechas y sus vistas. En esta sesión el plugin *aporta sus propias vistas* en puntos fijos de la app, y el núcleo las muestra sin saber de quién son.
+
+[NOTE]
+====
+*Código de ejemplo:* https://github.com/uallps/TaskApp-2026[uallps/TaskApp-2026]. La etiqueta `sesion-8` contiene el estado del proyecto al terminar esta sesión: `git clone https://github.com/uallps/TaskApp-2026.git` y `git checkout sesion-8`.
+====
+
+====
+.Objetivos de aprendizaje
+* Reconocer el acoplamiento entre las vistas del núcleo y una característica concreta.
+* Definir un protocolo con *tipos asociados* (`associatedtype`) para que cada plugin devuelva sus propias vistas.
+* Usar `@ViewBuilder` en los métodos de un protocolo.
+* Guardar vistas de tipos distintos en una lista con `AnyView` (*borrado de tipo*).
+* Identificar los patrones que forman el sistema de plugins: Registry, Singleton, Observer, Strategy, inversión de dependencias y abierto/cerrado.
+====
+
+Al terminar, la app se ve y funciona igual que en la sesión 7, pero ninguna vista del núcleo nombra el plugin de fechas: el interruptor de Ajustes, la fecha de la fila y el selector del detalle los aporta el plugin.
+
+[cols="1,1,1",frame=none,grid=none]
+|===
+a| .El detalle con la vista del plugin (Linux)
+image::s8-linux-detalle.png[Detalle de una tarea en Linux con Fecha de vencimiento activada y el calendario]
+a| .La fila con la fecha del plugin (Linux)
+image::s8-linux-lista.png[Lista de tareas en Linux con la fecha de vencimiento en Revisar prácticas hoy]
+a| .Ajustes con el interruptor del plugin (Linux)
+image::s8-linux-ajustes.png[Ajustes en Linux con Mostrar fechas de vencimiento]
+|===
+
+== Teoría (30 min)
+
+=== El problema: vistas acopladas
+
+Así quedó la sesión 7:
+
+[cols="1,2",options="header"]
+|===
+| Vista del núcleo | Lo que sabe del plugin de fechas
+
+| `TaskApp`
+| Crea `DueDatePlugin` y lo pone en el entorno.
+
+| `TaskListView`
+| Lo pide al entorno, pregunta la fecha de cada tarea y hace un `Binding` para el detalle.
+
+| `TaskRowView`
+| Recibe una fecha y crea `DueDateRowView`.
+
+| `TaskDetailView`
+| Recibe un `Binding` a la fecha y crea `DueDateDetailView`.
+
+| `SettingsView`
+| Tiene el interruptor «Mostrar fechas de vencimiento».
+|===
+
+Un segundo plugin con vistas (etiquetas, recordatorios…) obligaría a tocar las cinco. El núcleo no estaría *cerrado para modificación*.
+
+=== La solución: el plugin aporta sus vistas
+
+Un *plugin de vista* promete vistas para unos *puntos de extensión* fijos: la fila, el detalle y Ajustes. El núcleo, en cada punto, pide al registro las vistas de todos los plugins y las muestra en orden.
+
+[plantuml]
+----
+@startuml
+skinparam monochrome true
+hide empty members
+
+interface FeaturePlugin {
+  name: String
+}
+interface DataPlugin {
+  willDeleteTask(task)
+  didDeleteTask(id)
+}
+interface ViewPlugin {
+  isEnabled: Bool
+  taskRowView(for:) -> RowContent
+  taskDetailView(for:) -> DetailContent
+  settingsView() -> SettingsContent
+}
+class PluginRegistry <<Singleton>> {
+  taskRowViews(for:) -> [PluginView]
+  taskDetailViews(for:) -> [PluginView]
+  settingsViews() -> [PluginView]
+}
+class DueDatePlugin
+class TaskRowView
+class TaskDetailView
+class SettingsView
+
+FeaturePlugin <|-- DataPlugin
+FeaturePlugin <|-- ViewPlugin
+DataPlugin <|.. DueDatePlugin
+ViewPlugin <|.. DueDatePlugin
+PluginRegistry o-- "*" FeaturePlugin
+TaskRowView ..> PluginRegistry
+TaskDetailView ..> PluginRegistry
+SettingsView ..> PluginRegistry
+@enduml
+----
+
+=== Tipos asociados: cada plugin, su tipo de vista
+
+En una vista se escribe `var body: some View`. En un *protocolo* no se puede:
+
+[source,swift]
+----
+// ❌ Error: 'some' no puede ser el tipo de un requisito de protocolo
+func taskRowView(for task: Task) -> some View
+----
+
+`some View` significa «un tipo de vista concreto que elige quien implementa». En un protocolo eso se escribe con un *tipo asociado*: un nombre que cada implementación rellena con su tipo.
+
+[source,swift]
+----
+associatedtype RowContent: View                    // cada plugin dirá cuál es
+func taskRowView(for task: Task) -> RowContent
+
+// En DueDatePlugin, Swift deduce RowContent a partir del cuerpo:
+func taskRowView(for task: Task) -> some View { DueDateRowView(date: …) }
+----
+
+`@ViewBuilder` en el requisito permite que las implementaciones usen `if`, varias vistas seguidas, etc., como en un `body`.
+
+=== Borrado de tipo: `AnyView`
+
+Cada plugin devuelve un tipo distinto (`DueDateRowView`, `TagsView`…), pero un `ForEach` necesita una lista de *un solo* tipo. `AnyView` envuelve cualquier vista en un tipo común: se pierde la información del tipo concreto (de ahí *borrado de tipo*) a cambio de poder guardarlas juntas. Tiene un pequeño coste, aceptable para unas pocas vistas por fila.
+
+=== Los patrones del sistema de plugins
+
+[cols="1,3",options="header"]
+|===
+| Patrón o principio | Dónde está
+
+| *Registry*
+| `PluginRegistry` guarda los plugins y responde «¿quién aporta algo aquí?».
+
+| *Singleton*
+| `PluginRegistry.shared`: un único registro, accesible desde cualquier parte.
+
+| *Observer*
+| Sesión 7: el registro avisa a los `DataPlugin` al borrar una tarea.
+
+| *Strategy*
+| Cada plugin decide *cómo* se dibuja su parte de la fila, del detalle y de Ajustes.
+
+| *Inversión de dependencias*
+| Las vistas del núcleo dependen de la abstracción (`ViewPlugin`), no de `DueDatePlugin`.
+
+| *Abierto/cerrado*
+| Un plugin nuevo se añade sin modificar el núcleo: solo se registra.
+|===
+
+=== Alternativas que no elegimos
+
+[cols="1,2",options="header"]
+|===
+| Alternativa | Por qué no
+
+| Un modificador por plugin (`.dueDateRow(task)`)
+| La fila tendría que conocer cada modificador: vuelve el acoplamiento.
+
+| Un `@Environment` por plugin
+| Un objeto en el entorno por cada plugin, y la fila los tendría que pedir uno a uno.
+
+| *El registro* (lo que hacemos)
+| Un único punto de consulta; N plugins sin cambiar el núcleo; el orden es el de registro.
+|===
+
+== Demostración: TaskApp con plugins de vista (1 h 15 min)
+
+Partimos de la sesión 7. Solo hay un fichero nuevo, `Infrastructure/Plugins/ViewPlugin.swift`; lo demás son cambios en el registro, en el plugin y en las vistas del núcleo.
+
+=== Paso 1: el protocolo `ViewPlugin`
+
+[source,swift]
+----
+import SwiftUI
+
+/// Plugin que aporta vistas en puntos fijos de la app: la fila de una tarea,
+/// su detalle y la pantalla de Ajustes. El núcleo las muestra sin saber de quién son.
+protocol ViewPlugin: FeaturePlugin { // <1>
+    /// Cada plugin elige el tipo de sus vistas (en un protocolo no vale `some View`).
+    associatedtype RowContent: View // <2>
+    associatedtype DetailContent: View
+    associatedtype SettingsContent: View
+
+    /// Si sus vistas de fila y de detalle se muestran ahora.
+    var isEnabled: Bool { get } // <3>
+
+    /// Lo que el plugin añade a la fila de una tarea.
+    @ViewBuilder func taskRowView(for task: Task) -> RowContent // <4>
+    /// Lo que el plugin añade al detalle de una tarea.
+    @ViewBuilder func taskDetailView(for task: Task) -> DetailContent
+    /// Sus ajustes, en la pantalla de Ajustes.
+    @ViewBuilder func settingsView() -> SettingsContent
+}
+----
+<1> Hereda de `FeaturePlugin`, como `DataPlugin`. Un plugin puede cumplir los dos.
+<2> Tres *tipos asociados*, uno por punto de extensión. Cada plugin los rellena con sus propias vistas.
+<3> El plugin decide si está activo; normalmente, leyendo un ajuste.
+<4> `@ViewBuilder` permite escribir el cuerpo de estos métodos como el de una vista: con `if`, varias vistas, etc.
+
+=== Paso 2: el registro devuelve las vistas
+
+Se añade al final de `PluginRegistry.swift`, que ahora importa `SwiftUI` en lugar de `Foundation`:
+
+[source,swift]
+----
+    // MARK: - Vistas de los plugins
+
+    /// Los plugins que aportan vistas.
+    private var viewPlugins: [any ViewPlugin] { // <1>
+        plugins.compactMap { $0 as? any ViewPlugin }
+    }
+
+    /// Lo que añaden a la fila de una tarea los plugins activos, en orden de registro.
+    func taskRowViews(for task: Task) -> [PluginView] {
+        viewPlugins.filter(\.isEnabled).map { plugin in // <2>
+            PluginView(id: plugin.name, view: AnyView(plugin.taskRowView(for: task))) // <3>
+        }
+    }
+
+    /// Lo que añaden al detalle de una tarea los plugins activos.
+    func taskDetailViews(for task: Task) -> [PluginView] {
+        viewPlugins.filter(\.isEnabled).map { plugin in
+            PluginView(id: plugin.name, view: AnyView(plugin.taskDetailView(for: task)))
+        }
+    }
+
+    /// Los ajustes de todos los plugins, también de los apagados: así se pueden volver a encender.
+    func settingsViews() -> [PluginView] { // <4>
+        viewPlugins.map { plugin in
+            PluginView(id: plugin.name, view: AnyView(plugin.settingsView()))
+        }
+    }
+}
+
+/// Una vista aportada por un plugin, lista para un `ForEach`.
+struct PluginView: Identifiable { // <5>
+    /// El nombre del plugin: no hay dos iguales.
+    let id: String
+    /// Vistas de tipos distintos guardadas con un tipo común (borrado de tipo).
+    let view: AnyView
+}
+----
+<1> `any ViewPlugin`: «cualquier tipo que cumpla `ViewPlugin`». Con tipos asociados, Swift exige escribir `any` delante.
+<2> Solo los plugins activos aportan a la fila y al detalle.
+<3> `AnyView(...)` borra el tipo concreto de la vista del plugin: todas quedan como `AnyView` y caben en la misma lista.
+<4> Los ajustes se piden a todos, también a los apagados; si no, no habría forma de volver a encender un plugin.
+<5> `ForEach` necesita elementos `Identifiable`. Cada vista se identifica por el nombre de su plugin.
+
+=== Paso 3: el plugin aporta sus vistas
+
+`DueDatePlugin` cumple ahora los dos protocolos y recibe la configuración. Fichero completo:
+
+[source,swift]
+----
+import SwiftUI
+import Observation
+
+/// Plugin de fechas de vencimiento. Guarda la fecha de cada tarea en su propio fichero;
+/// como plugin de datos, la borra cuando se borra la tarea; como plugin de vista,
+/// aporta la fecha de la fila, el selector del detalle y su ajuste.
+@Observable
+final class DueDatePlugin: DataPlugin, ViewPlugin { // <1>
+    let name = "Fechas de vencimiento"
+
+    /// Las fechas guardadas. Cada cambio se guarda.
+    private(set) var dueDates: [TaskDueDate] = [] {
+        didSet { save() }
+    }
+
+    @ObservationIgnored private let config: AppConfig // <2>
+    @ObservationIgnored private let storageProvider: DueDateStorageProvider
+    @ObservationIgnored private var loaded = false
+
+    init(config: AppConfig, storageProvider: DueDateStorageProvider = JSONDueDateStorageProvider()) {
+        self.config = config
+        self.storageProvider = storageProvider
+        _Concurrency.Task { await loadDueDates() }
+    }
+
+    /// Carga las fechas guardadas, solo la primera vez. Si no hay fichero, no hay fechas.
+    func loadDueDates() async {
+        guard !loaded else { return }
+        loaded = true
+        do {
+            dueDates = try await storageProvider.loadDueDates()
+        } catch {
+            print("No se han cargado fechas: \(error)")
+        }
+    }
+
+    /// La fecha de una tarea, si tiene.
+    func dueDate(for taskID: UUID) -> Date? {
+        dueDates.first { $0.taskID == taskID }?.date
+    }
+
+    /// Pone o quita (nil) la fecha de una tarea.
+    func setDueDate(_ date: Date?, for taskID: UUID) {
+        var updated = dueDates.filter { $0.taskID != taskID }
+        if let date {
+            updated.append(TaskDueDate(taskID: taskID, date: date))
+        }
+        dueDates = updated  // un solo cambio: se guarda una vez
+    }
+
+    // MARK: - DataPlugin: el registro nos avisa al borrar una tarea
+
+    func willDeleteTask(_ task: Task) {
+        guard dueDate(for: task.id) != nil else { return }
+        setDueDate(nil, for: task.id)
+        print("\(name): borrada la fecha de «\(task.title)»")
+    }
+
+    func didDeleteTask(id: UUID) {
+        print("\(name): la tarea \(id) ya no existe")
+    }
+
+    // MARK: - ViewPlugin: las vistas que el plugin aporta
+
+    /// El ajuste «Mostrar fechas de vencimiento».
+    var isEnabled: Bool { config.showDueDates } // <3>
+
+    func taskRowView(for task: Task) -> some View { // <4>
+        DueDateRowView(date: dueDate(for: task.id))
+    }
+
+    func taskDetailView(for task: Task) -> some View {
+        DueDateDetailView(dueDate: Binding( // <5>
+            get: { self.dueDate(for: task.id) },
+            set: { self.setDueDate($0, for: task.id) }
+        ))
+    }
+
+    func settingsView() -> some View { // <6>
+        Toggle("Mostrar fechas de vencimiento", isOn: Binding(
+            get: { self.config.showDueDates },
+            set: { self.config.showDueDates = $0 }
+        ))
+    }
+
+    private func save() {
+        let dueDates = dueDates
+        _Concurrency.Task {
+            do {
+                try await storageProvider.saveDueDates(dueDates)
+            } catch {
+                print("No se han guardado las fechas: \(error)")
+            }
+        }
+    }
+}
+----
+<1> Plugin de datos (sesión 7) y de vista (hoy) a la vez.
+<2> Necesita la configuración para saber si está activo y para su interruptor de Ajustes.
+<3> El plugin está activo si el ajuste lo dice. La fila y el detalle dejan de recibir `showDueDates`.
+<4> En la implementación sí vale `some View`: Swift deduce `RowContent` (aquí, `DueDateRowView`).
+<5> El `Binding` que en la sesión 7 hacía la lista, ahora lo hace el plugin: es el único que sabe dónde están sus datos.
+<6> El interruptor que antes estaba fijo en `SettingsView`.
+
+Las vistas `DueDateRowView` y `DueDateDetailView` no cambian.
+
+=== Paso 4: el núcleo deja de nombrar el plugin
+
+La app crea el plugin y lo registra. Ya no lo pone en el entorno:
+
+[source,swift]
+----
+import SwiftUI
+
+@main
+struct TaskApp: App {
+    /// Una sola configuración para toda la app: la comparten Tareas y Ajustes.
+    @State private var config: AppConfig // <1>
+    @State private var selection: String? = "tareas"
+
+    /// Los plugins se crean y se registran una sola vez, al arrancar la app.
+    /// Es el único sitio del código que nombra cada plugin.
+    init() {
+        let config = AppConfig()
+        PluginRegistry.shared.register(DueDatePlugin(config: config)) // <2>
+        _config = State(wrappedValue: config)
+    }
+
+    var body: some Scene {
+        WindowGroup {
+#if os(iOS)
+            TabView {
+                TaskListView(storageProvider: config.storageType.makeProvider())
+                    // Las pestañas conservan su estado: al cambiar de almacenamiento se rehace la lista.
+                    .id(config.storageType)
+                    .tabItem { Label("Tareas", systemImage: "checklist") }
+                SettingsView()
+                    .tabItem { Label("Ajustes", systemImage: "gearshape") }
+            }
+            .environment(config)
+#else
+            NavigationSplitView {
+                List(selection: $selection) {
+                    NavigationLink(value: "tareas") {
+                        Label("Tareas", systemImage: "checklist")
+                    }
+                    NavigationLink(value: "ajustes") {
+                        Label("Ajustes", systemImage: "gearshape")
+                    }
+                }
+            } detail: {
+                switch selection {
+                case "tareas":
+                    // La lista se crea al elegir Tareas, con el almacenamiento elegido en Ajustes.
+                    TaskListView(storageProvider: config.storageType.makeProvider())
+                case "ajustes":
+                    SettingsView()
+                default:
+                    Text("Elige una opción")
+                }
+            }
+            .environment(config)
+#endif
+        }
+    }
+}
+----
+<1> La configuración se crea en el `init`, porque el plugin la necesita al crearse.
+<2> Una línea por plugin. El registro guarda el plugin; nadie más necesita tenerlo, y por eso ya no hay `.environment(dueDates)`.
+
+La lista vuelve a ser la de la sesión 6 (más el `init` de la sesión 7):
+
+[source,swift]
+----
+import SwiftUI
+
+struct TaskListView: View {
+    @State private var viewModel: TaskListViewModel
+    /// La configuración la crea la app y llega por el entorno: es la misma que edita Ajustes.
+    @Environment(AppConfig.self) private var config
+
+    /// Quien crea la lista decide dónde se guardan las tareas.
+    init(storageProvider: StorageProvider = JSONStorageProvider()) {
+        _viewModel = State(wrappedValue: TaskListViewModel(storageProvider: storageProvider))
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(viewModel.tasks) { task in
+                    taskRow(task: task)
+                }
+            }
+            .toolbar {
+                Button("Añadir tarea") {
+                    viewModel.addTask()
+                }
+            }
+            .navigationTitle("Tareas")
+        }
+    }
+
+    /// Una fila: enlace al detalle de la tarea, con menú contextual para borrarla.
+    private func taskRow(task: Task) -> some View {
+        NavigationLink(destination: TaskDetailView(task: binding(for: task))) { // <1>
+            TaskRowView(
+                task: task,
+                showPriorities: config.showPriorities,
+                toggleCompletion: { viewModel.toggleCompletion(id: task.id) }
+            )
+            .contextMenu {
+                Button("Eliminar tarea") {
+                    viewModel.removeTask(id: task.id)
+                }
+            }
+        }
+    }
+
+    /// Un enlace (Binding) para que el detalle edite la tarea. No toca los datos:
+    /// leer y escribir se traducen a métodos del ViewModel.
+    private func binding(for task: Task) -> Binding<Task> {
+        Binding(
+            get: { viewModel.task(id: task.id) ?? task },
+            set: { viewModel.updateTask($0) }
+        )
+    }
+}
+----
+<1> Sin plugin en el entorno, sin fecha para la fila y sin `dueDateBinding(for:)`.
+
+La fila muestra lo que le dé el registro:
+
+[source,swift]
+----
+import SwiftUI
+
+/// Fila de una tarea. No conoce el ViewModel ni los plugins: muestra lo que
+/// le dé el registro para esta tarea.
+struct TaskRowView: View {
+    let task: Task
+    let showPriorities: Bool
+    let toggleCompletion: () -> Void
+
+    var body: some View {
+        HStack {
+            Button(action: toggleCompletion) {
+                Image(systemName: task.isCompleted ? "checkmark.circle.fill" : "circle")
+                    .foregroundColor(.taskAccent)
+            }
+            .buttonStyle(.plain)
+            VStack(alignment: .leading) {
+                Text(task.title)
+                    .strikethrough(task.isCompleted)
+                ForEach(PluginRegistry.shared.taskRowViews(for: task)) { pluginView in // <1>
+                    pluginView.view
+                }
+#if Prioridades
+                if showPriorities, let priority = task.priority { // <2>
+                    Text("Prioridad: \(priority.rawValue)")
+                        .taskCaption(color: priority.color)
+                }
+#endif
+            }
+        }
+    }
+}
+----
+<1> Un punto de extensión: aquí aparece lo de cada plugin activo, en orden de registro. Con cero plugins, no aparece nada.
+<2> La prioridad sigue en el núcleo, con su trait. Convertirla también en plugin es parte de la actividad.
+
+El detalle, igual:
+
+[source,swift]
+----
+import SwiftUI
+
+/// Detalle de una tarea. Recibe un enlace (@Binding) a la tarea de la lista:
+/// lo que se edita aquí cambia la tarea del ViewModel, sin copias.
+/// Debajo, lo que añadan los plugins para esta tarea.
+struct TaskDetailView: View {
+    @Binding var task: Task
+
+    var body: some View {
+        Form {
+            TextField("Título de la tarea", text: $task.title)
+            Toggle("Completada", isOn: $task.isCompleted)
+            ForEach(PluginRegistry.shared.taskDetailViews(for: task)) { pluginView in // <1>
+                pluginView.view
+            }
+        }
+        .navigationTitle(task.title)
+    }
+}
+----
+<1> El segundo punto de extensión.
+
+Y Ajustes:
+
+[source,swift]
+----
+import SwiftUI
+
+/// Pantalla de Ajustes: activa o desactiva las características en ejecución.
+struct SettingsView: View {
+    @Environment(AppConfig.self) private var config
+
+    var body: some View {
+        @Bindable var config = config
+        Form {
+            Section(header: Text("Características")) {
+                // Los ajustes de los plugins (por ejemplo, «Mostrar fechas de vencimiento»).
+                ForEach(PluginRegistry.shared.settingsViews()) { pluginView in // <1>
+                    pluginView.view
+                }
+#if Prioridades
+                Toggle("Mostrar prioridades", isOn: $config.showPriorities)
+#endif
+            }
+#if canImport(SwiftData)
+            // Solo en Apple hay dónde elegir; en Linux y Windows las tareas van siempre en JSON.
+            Section(header: Text("Almacenamiento")) {
+                Picker("Guardar las tareas en", selection: $config.storageType) {
+                    ForEach(StorageType.allCases) { type in
+                        Text(type.rawValue).tag(type)
+                    }
+                }
+            }
+#endif
+        }
+        .navigationTitle("Ajustes")
+    }
+}
+----
+<1> El tercer punto de extensión: los ajustes de cada plugin.
+
+[TIP]
+====
+Comprobadlo con una búsqueda: en `Core/`, `Features/Settings/` y `Application/` la palabra `DueDate` solo aparece en `TaskApp.swift`, en la línea que registra el plugin. Si se borra esa línea, la app compila y funciona sin fechas.
+====
+
+=== Paso 5: probarlo
+
+La app debe comportarse *exactamente* igual que al terminar la sesión 7: es una refactorización.
+
+. En el detalle de una tarea, activar *Fecha de vencimiento*; la fila muestra «Vence: …».
+. En Ajustes, apagar «Mostrar fechas de vencimiento» (ahora lo aporta el plugin): desaparece de la fila *y del detalle*.
+. Cerrar y abrir la app: se conservan las tareas, las fechas y el ajuste.
+. Borrar una tarea con fecha: su fecha desaparece de `due-dates.json` (el observador de la sesión 7 sigue funcionando).
+. Comentar la línea `PluginRegistry.shared.register(...)` y ejecutar: la app funciona sin fechas y sin su ajuste.
+
+== Actividad: plugins de vista en BookApp (1 h 45 min)
+
+=== Qué hay que hacer
+
+. *`ViewPlugin`* y las funciones del registro (`taskRowViews`, `taskDetailViews`, `settingsViews`, con los nombres de vuestro dominio).
+. *Vuestro plugin de datos de la sesión 7 aporta sus vistas:* fila del libro, detalle y ajuste. Las vistas del núcleo dejan de nombrarlo.
+. *Un segundo plugin* por equipo, con datos y vistas, para comprobar que se añade sin tocar el núcleo (solo su registro).
+. *El diagrama de clases* de vuestro sistema de plugins, como el de la teoría.
+
+=== Comprobad vuestro diseño
+
+* Buscad el nombre de cada plugin en el proyecto: ¿dónde aparece fuera de su carpeta?
+* ¿En qué orden se ven las vistas de dos plugins en la fila? ¿Cómo lo cambiaríais?
+* ¿Qué pasa con el ajuste de un plugin cuando está apagado? ¿Y con sus datos cuando se borra un libro?
+* ¿Por qué el registro devuelve `AnyView` y no `some View`?
+
+== Entregable y criterios de revisión
+
+* El proyecto de BookApp con los plugins de vista, en los dos productos.
+* Capturas de la fila, el detalle y Ajustes con dos plugins activos, y con uno de ellos apagado.
+* El diagrama de clases del sistema de plugins.
+
+[cols="1,3",options="header"]
+|===
+| Qué se evalúa | Qué debéis demostrar
+
+| *Desacoplamiento*
+| Las vistas del núcleo no nombran ningún plugin; solo el registro de la app los crea.
+
+| *Extensibilidad*
+| El segundo plugin se ha añadido sin modificar el núcleo.
+
+| *Activación*
+| Al apagar un plugin en Ajustes desaparecen sus vistas, pero su ajuste sigue ahí.
+
+| *Datos*
+| Los plugins siguen limpiando sus datos al borrar un libro.
+|===
