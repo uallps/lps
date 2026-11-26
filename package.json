@@ -1,5 +1,6 @@
 {
     "devDependencies": {
+        "@asciidoctor/core": "~2.2",
         "antora": "3.1.12",
         "browser-sync": "^3.0.4",
         "concurrently": "^9.2.1",
@@ -7,6 +8,10 @@
     },
     "scripts": {
         "build": "npx antora antora-playbook.yml",
+        "html": "node scripts/build-html.cjs",
+        "html:watch": "nodemon --watch modules --ext adoc,png,jpg,jpeg,svg --exec 'npm run html'",
+        "html:serve": "browser-sync start --server build/html --files 'build/html/**/*' --no-open",
+        "html:dev": "npm run html && concurrently 'npm run html:watch' 'npm run html:serve'",
         "watch": "nodemon --watch modules --watch antora-playbook.yml --ext adoc,yml --exec 'npm run build'",
         "serve": "browser-sync start --server build/site --files 'build/site/**/*' --no-open",
         "dev": "npm run build && concurrently 'npm run watch' 'npm run serve'"
