@@ -1,5 +1,5 @@
 = BookApp: núcleo común y modelo de variabilidad
-:revdate: 2026-10-22
+:revdate: 2026-11-26
 :lang: es
 :toc-title: Índice
 :figure-caption: Figura
@@ -36,7 +36,7 @@ En un equipo de cinco integrantes se desarrollarán, por tanto, *quince caracter
 * Mostrar la biblioteca y consultar la información de un libro.
 * Editar el libro y cambiar su estado de lectura.
 * Eliminar un libro.
-* Guardar y recuperar la biblioteca en almacenamiento local (la tecnología se fijará antes de implementar esta fase).
+* Guardar y recuperar la biblioteca en almacenamiento local (véase el apartado 6).
 
 El Core no depende de red, cuentas de usuario, catálogos externos ni de ninguna de las features variables. Debe poder ejecutarse por sí solo.
 
@@ -69,7 +69,7 @@ El Core no depende de red, cuentas de usuario, catálogos externos ni de ninguna
 
 *Acotación:* F2 son anotaciones personales (incluidas durante la lectura); F4 es una valoración global del libro. F5 se puede calcular usando exclusivamente el Core, sin exigir F1.
 
-Cada feature tendrá un punto de activación/desactivación. La aplicación seguirá siendo utilizable cuando alguna se desactive. La forma concreta de implementar la variabilidad (feature flags, plugins o compilación condicional) se trabajará progresivamente en las sesiones correspondientes.
+Cada feature tendrá un punto de activación/desactivación. La aplicación seguirá siendo utilizable cuando alguna se desactive. La forma de implementar la variabilidad se trabaja por sesiones: feature flags y compilación condicional en la xref:session-4.adoc[sesión 4], y plugins en las xref:session-7.adoc[sesiones 7] y xref:session-8.adoc[8].
 
 == 3. Características originales por integrante
 
@@ -123,16 +123,26 @@ Las restricciones de dominio concretas se introducirán cuando existan dependenc
 | Core + las cinco comunes + las diez originales.
 |===
 
-Estas variantes son *configuraciones del mismo producto*, no repositorios que se clonan y modifican por separado. Se podrá concretar más adelante si se implementan mediante flags en ejecución, condiciones de compilación o esquemas de Xcode.
+Estas variantes son *configuraciones del mismo producto*, no repositorios que se clonan y modifican por separado. Cada producto es un target de Xcode y un trait de `Package.swift` (xref:session-4.adoc[sesión 4]), y en la xref:session-9.adoc[sesión 9] un pipeline de GitHub Actions compila todos los productos en macOS, Linux y Windows.
 
-== 6. Persistencia: decisión docente pendiente
+== 6. Persistencia: un protocolo y dos alternativas
 
-La *persistencia local* forma parte del Core y es obligatoria. Para mantener el producto inicial igual entre grupos, todos deberán emplear la *misma solución técnica*, aún por fijar.
+La *persistencia local* forma parte del Core y es obligatoria. Todos los grupos usan la misma solución: un protocolo de almacenamiento, `BookStorageProvider`, y dos alternativas que lo cumplen, modeladas en el diagrama como un grupo alternativo (XOR) dentro de «Persistencia».
 
-* *Opción A:* Core Data clásico o SwiftData como tecnología común obligatoria.
-* *Opción B:* diseñar un protocolo de almacenamiento y dos alternativas (JSON y Core Data/SwiftData) modeladas mediante un XOR.
+[cols="1,2,2",options="header"]
+|===
+| Alternativa | Dónde funciona | Sesión
 
-No se debe presentar el XOR como requisito definitivo mientras no se adopte formalmente la opción B. Tampoco debe confundirse Core Data con SwiftData: son tecnologías/API diferentes, aunque ambas permiten persistencia local estructurada.
+| *JSON*
+| macOS, Linux y Windows.
+| xref:session-6.adoc[Sesión 6]
+
+| *SwiftData*
+| Solo en los sistemas de Apple. En Linux y Windows queda fuera con `#if canImport(SwiftData)`.
+| xref:session-7.adoc[Sesión 7]
+|===
+
+El ViewModel del listado solo conoce el protocolo: añadir la segunda alternativa no lo cambia. SwiftData es la forma actual de usar desde Swift la base de datos de Apple que en el diagrama inicial se llamaba «Core Data».
 
 == 7. Organización del trabajo (grupos de cinco)
 
@@ -148,16 +158,38 @@ No se debe presentar el XOR como requisito definitivo mientras no se adopte form
 * Se pueden activar las cinco features comunes, y cada una demuestra su comportamiento mínimo.
 * Desactivar una feature no impide gestionar libros con el Core.
 * La variante Completa integra también las diez features originales.
-* Los datos del Core se conservan entre ejecuciones cuando se implemente la persistencia.
+* Los datos del Core se conservan entre ejecuciones, con cualquiera de las dos alternativas de persistencia.
 * Se conserva un único repositorio por equipo y se evitan bifurcaciones «copiar y modificar» para las variantes.
 
-== 9. Secuencia docente prevista
+== 9. Secuencia de las sesiones
 
-. Tras el brainstorming y la sesión 2 de introducción a la interfaz de usuario, fijar el alcance compartido de BookApp.
-. En la sesión 3, ver la demostración del profesor con *TaskApp Pro* y aplicar el modelado de características al producto del alumnado, *BookApp*.
-. Formalizar el diagrama de características y modelar los datos del Core.
-. Implementar las cinco features comunes y sus puntos de variación.
-. Integrar las características originales de los integrantes.
-. Validar variantes, persistencia, tests y automatización.
+En cada sesión el profesor hace la demostración con *TaskApp Pro* y los grupos aplican lo mismo a *BookApp*, con este documento como referencia de alcance.
 
-La xref:session-3.adoc[sesión 3 de Modelado de Características] mantiene la demostración del profesor con TaskApp Pro. Los estudiantes realizan las actividades sobre BookApp, utilizando este documento como referencia de alcance.
+[cols="1,3",options="header"]
+|===
+| Sesión | BookApp
+
+| xref:session-2.adoc[2]
+| Brainstorming y definición inicial del producto.
+
+| xref:session-3.adoc[3]
+| Diagrama de características y listado de libros con MVVM.
+
+| xref:session-4.adoc[4]
+| Dos productos del mismo código y feature flags para F1.
+
+| xref:session-5.adoc[5]
+| Detalle del libro, navegación y ramas de Git.
+
+| xref:session-6.adoc[6]
+| Persistencia en JSON, Ajustes compartidos y tema.
+
+| xref:session-7.adoc[7]
+| SwiftData como segunda alternativa y un plugin de datos por integrante.
+
+| xref:session-8.adoc[8]
+| Plugins de vista: el núcleo deja de nombrar los plugins.
+
+| xref:session-9.adoc[9]
+| Productos como selección de plugins y pipeline de GitHub Actions.
+|===
