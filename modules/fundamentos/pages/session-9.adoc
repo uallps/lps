@@ -1,0 +1,908 @@
+= Sesión 9: Línea de productos con GitHub Actions
+:lang: es
+:toc-title: Índice
+:figure-caption: Figura
+:table-caption: Tabla
+:example-caption: Ejemplo
+:toc: left
+:toclevels: 3
+:source-highlighter: highlight.js
+:icons: font
+
+En la sesión 4 sacamos dos productos del mismo código y en la sesión 8 cada característica pasó a ser un plugin. Ahora un producto es *una selección de plugins*: el producto base no registra ninguno y el nuevo *TaskApp Premium* registra el de fechas. Con tres productos y tres sistemas ya hay nueve combinaciones, y nadie las prueba todas a mano. En esta sesión montamos desde cero un *pipeline* de GitHub Actions que compila los nueve, saca una captura de cada uno, publica una versión descargable al etiquetar el código y avisa al equipo en Discord.
+
+[NOTE]
+====
+*Código de ejemplo:* https://github.com/uallps/TaskApp-2026[uallps/TaskApp-2026]. La etiqueta `sesion-9` contiene el estado del proyecto al terminar esta sesión: `git clone https://github.com/uallps/TaskApp-2026.git` y `git checkout sesion-9`.
+====
+
+====
+.Objetivos de aprendizaje
+* Ver cada producto de la línea como una *configuración* del modelo de características.
+* Explicar qué son la *integración continua* y la *entrega continua*.
+* Escribir un *workflow* de GitHub Actions: eventos, jobs, pasos, runners y actions.
+* Usar una *matriz* para compilar todos los productos en todos los sistemas.
+* Guardar *artefactos*, acelerar con *caché* y publicar una *release* al etiquetar una versión.
+* Guardar un *secreto* y usarlo para avisar en Discord con un *webhook*.
+====
+
+Estas capturas no las ha hecho nadie a mano: las saca el propio pipeline en las máquinas de GitHub, una por producto y sistema.
+
+[cols="1,1",frame=none,grid=none]
+|===
+a| .Producto base en macOS: sin prioridades
+image::s9-ci-base-macos.png[TaskApp base en el runner de macOS de GitHub, con tres tareas sin prioridad]
+a| .TaskApp Premium en macOS: con prioridades
+image::s9-ci-premium-macos.png[TaskApp Premium en el runner de macOS de GitHub, con la prioridad de cada tarea]
+a| .Producto base en Linux
+image::s9-ci-base-linux.png[TaskApp base en Linux con GTK, sin prioridades]
+a| .TaskApp Premium en Linux
+image::s9-ci-premium-linux.png[TaskApp Premium en Linux con GTK, con prioridades]
+|===
+
+== Teoría
+
+=== El problema: ¿compilan todos los productos?
+
+Desde esta sesión, TaskApp tiene tres productos y se compila en tres sistemas:
+
+[cols="1,1,1,1",options="header"]
+|===
+| | macOS (Xcode) | Linux (SwiftPM) | Windows (SwiftPM)
+
+| *Base*
+| `TaskApp`
+| `swift build`
+| `swift build`
+
+| *Prioridades*
+| `TaskApp Prioridades`
+| `--traits Prioridades`
+| `--traits Prioridades`
+
+| *Premium*
+| `TaskApp Premium`
+| `--traits Premium`
+| `--traits Premium`
+|===
+
+Cada uno compila un código distinto: lo que hay dentro de `#if Prioridades` o `#if FechasVencimiento` solo entra en algunos. Un cambio en el núcleo puede compilar en el producto con el que trabajáis y romper otro que nadie ha abierto esa semana. Con cada producto nuevo o cada sistema nuevo, las combinaciones se multiplican.
+
+La respuesta de una línea de productos es tratar *la construcción como un activo más*, igual que el código: un guion que compila y comprueba todos los productos cada vez que alguien sube un cambio. En la página de inicio de la asignatura aparece en la lista de activos como _scripts de construcción y configuración_.
+
+=== Un producto es una configuración
+
+En el modelo de características, un producto es una *configuración*: la lista de características opcionales que lleva.
+
+[cols="1,1,1",options="header"]
+|===
+| Producto | Prioridades | Fechas de vencimiento
+
+| Base | |
+| Prioridades | ✓ |
+| Premium | ✓ | ✓
+|===
+
+Esa tabla se lleva al código en dos sitios:
+
+* *En Xcode*, cada producto es un target con sus variables de compilación. El target `TaskApp Premium` tiene `Premium Prioridades FechasVencimiento` en _Active Compilation Conditions_.
+* *En `Package.swift`*, cada característica es un trait, y un producto es un trait que activa otros:
++
+[source,swift]
+----
+traits: [
+    .trait(name: "Prioridades", description: "Característica opcional: prioridad de la tarea"),
+    .trait(name: "FechasVencimiento", description: "Característica opcional: plugin de fechas de vencimiento"),
+    // Un producto es una selección de características.
+    .trait(name: "Premium", description: "Producto Premium: prioridades y fechas de vencimiento",
+           enabledTraits: ["Prioridades", "FechasVencimiento"]),
+],
+----
+
+Y el único sitio que nombra los plugins, al arrancar la app, registra los de las características del producto:
+
+[source,swift]
+----
+init() {
+    let config = AppConfig()
+#if FechasVencimiento
+    PluginRegistry.shared.register(DueDatePlugin(config: config))
+#endif
+    _config = State(wrappedValue: config)
+}
+----
+
+=== Integración continua y entrega continua
+
+*Integración continua* (CI, _continuous integration_):: cada cambio que llega al repositorio se compila y se prueba automáticamente, en máquinas limpias. Si algo se rompe, se sabe en minutos y se sabe qué commit fue.
+*Entrega continua* (CD, _continuous delivery_):: lo que pasa la integración continua se empaqueta y se publica sin pasos manuales: aquí, una *release* de GitHub con un descargable por producto y sistema.
+
+El guion que hace las dos cosas se llama *pipeline*. GitHub Actions es el sistema de pipelines integrado en GitHub: no hay que instalar nada, se escribe en un fichero dentro del propio repositorio.
+
+=== Las piezas de GitHub Actions
+
+[cols="1,3",options="header"]
+|===
+| Pieza | Qué es
+
+| *Workflow*
+| Un fichero YAML en `.github/workflows/`. Un repositorio puede tener varios.
+
+| *Evento*
+| Lo que lo pone en marcha (`on:`): un push, un pull request, una etiqueta, un botón, una hora…
+
+| *Job*
+| Un trabajo que se ejecuta en una máquina propia. Los jobs de un workflow van *en paralelo*, salvo que uno dependa de otro (`needs:`).
+
+| *Runner*
+| La máquina donde se ejecuta un job (`runs-on:`): Linux, Windows o macOS, nueva y limpia en cada ejecución.
+
+| *Paso* (_step_)
+| Cada cosa que hace un job, en orden. O un comando (`run:`) o una action (`uses:`).
+
+| *Action*
+| Un paso ya hecho y reutilizable, publicado por GitHub o por otros en el https://github.com/marketplace?type=actions[Marketplace]: descargar el código, instalar Swift, subir ficheros…
+
+| *Matriz*
+| Una lista de valores que convierte un job en varios: uno por combinación.
+
+| *Artefacto*
+| Ficheros que guarda un job (un ejecutable, una captura) para descargarlos desde la página de la ejecución.
+
+| *Release*
+| Una versión publicada en el repositorio, asociada a una etiqueta de Git (`v1.0.0`), con ficheros descargables.
+
+| *Secreto*
+| Un valor privado (una contraseña, una URL de webhook) guardado en los ajustes del repositorio. No aparece en el código ni en los logs.
+|===
+
+Este es el pipeline que montaremos en la demostración:
+
+[plantuml]
+----
+@startuml
+skinparam monochrome true
+start
+:push a main, pull request o etiqueta v*;
+fork
+  :macOS
+  Base · Prioridades · Premium;
+fork again
+  :Linux
+  Base · Prioridades · Premium;
+fork again
+  :Windows
+  Base · Prioridades · Premium;
+end fork
+note right
+  cada job: compilar, empaquetar
+  y sacar una captura
+end note
+if (¿es una etiqueta v*?) then (sí)
+  :release con los 9 paquetes;
+else (no)
+endif
+:aviso en Discord
+(siempre, haya ido bien o mal);
+stop
+@enduml
+----
+
+=== Anatomía de un workflow
+
+El workflow más pequeño posible: cada vez que se sube un commit, una máquina Linux descarga el código y escribe un saludo.
+
+[source,yaml]
+----
+name: Hola                              # <1>
+
+on: push                                # <2>
+
+jobs:
+  saludo:                               # <3>
+    runs-on: ubuntu-latest              # <4>
+    steps:
+      - uses: actions/checkout@v4       # <5>
+      - name: Saludar                   # <6>
+        run: |
+          echo "Hola desde ${{ runner.os }}"
+          ls
+----
+<1> El nombre que se ve en la pestaña *Actions* del repositorio.
+<2> El evento: se ejecuta con cada `git push`, a cualquier rama.
+<3> Un job llamado `saludo`. El nombre lo elegimos nosotros.
+<4> El runner: una máquina Ubuntu recién creada.
+<5> Una action. El runner empieza vacío; `actions/checkout` descarga el repositorio. `@v4` fija la versión de la action.
+<6> Un paso con comandos. `run: |` permite varias líneas; `${{ runner.os }}` es una *expresión* que GitHub sustituye antes de ejecutar (aquí, `Linux`).
+
+YAML organiza todo por *sangría*, con espacios y nunca tabuladores: un espacio de más o de menos cambia el significado. Los comentarios empiezan por `#`.
+
+=== Cuándo se ejecuta: eventos
+
+[cols="1,2",options="header"]
+|===
+| Evento | Cuándo
+
+| `push`
+| Al subir commits. Se puede limitar a ramas (`branches: [main]`), a etiquetas (`tags: ["v*"]`) o a carpetas (`paths:`).
+
+| `pull_request`
+| Al abrir un pull request o subirle commits. Así se comprueba un cambio *antes* de mezclarlo (sesión 5).
+
+| `workflow_dispatch`
+| Añade un botón *Run workflow* en la pestaña Actions para lanzarlo a mano.
+
+| `schedule`
+| A una hora fija, con sintaxis de `cron`. Por ejemplo, `"0 6 * * 1"`: los lunes a las 6:00 (UTC).
+|===
+
+Se pueden combinar varios:
+
+[source,yaml]
+----
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+----
+
+=== Dónde se ejecuta: runners
+
+[cols="1,2",options="header"]
+|===
+| `runs-on:` | Máquina
+
+| `ubuntu-latest`
+| Ubuntu. La más rápida en arrancar. Con `container:` el job se ejecuta dentro de una imagen de Docker, por ejemplo `swift:6.3-noble`, que ya trae Swift.
+
+| `windows-latest`
+| Windows Server, con PowerShell y Visual Studio.
+
+| `macos-26`
+| macOS 26 con Xcode. Es la única donde se puede usar `xcodebuild`.
+|===
+
+En repositorios públicos los runners de GitHub son gratuitos. En los privados se descuentan minutos de la cuota de la cuenta, y los de Windows y macOS cuentan más que los de Linux.
+
+=== Qué hace: comandos y actions
+
+Un paso es *o* un comando *o* una action:
+
+[source,yaml]
+----
+steps:
+  - run: swift build                    # <1>
+  - uses: actions/cache@v4              # <2>
+    with:                               # <3>
+      path: .build
+      key: linux-${{ hashFiles('Package.resolved') }}
+----
+<1> `run`: comandos del sistema. En Linux y macOS se ejecutan con `bash`; en Windows, con PowerShell.
+<2> `uses`: una action, con el formato `propietario/repositorio@versión`.
+<3> `with`: los parámetros de la action. Cada action documenta los suyos en su página.
+
+Las actions que usaremos:
+
+[cols="1,2",options="header"]
+|===
+| Action | Para qué
+
+| `actions/checkout`
+| Descargar el código del repositorio en el runner.
+
+| `actions/upload-artifact` y `actions/download-artifact`
+| Guardar ficheros de un job y recuperarlos en otro (o descargarlos desde la web).
+
+| `actions/cache`
+| Guardar lo compilado (`.build`) entre ejecuciones para no recompilarlo todo.
+
+| `compnerd/gha-setup-swift`
+| Instalar Swift en Windows (es de la comunidad de Swift, no de GitHub).
+
+| `seanmiddleditch/gha-setup-vsdevenv`
+| Preparar las herramientas de Visual Studio que necesita Swift en Windows.
+|===
+
+Una action de terceros ejecuta su código con acceso a vuestro repositorio: usad las de autores conocidos y fijad siempre la versión (`@v4`, nunca sin versión).
+
+=== La matriz: un job, muchos productos
+
+Escribir un job por producto sería copiar y pegar tres veces lo mismo. Con una *matriz*, se escribe una vez y GitHub lo multiplica:
+
+[source,yaml]
+----
+jobs:
+  linux:
+    name: Linux (${{ matrix.producto }})             # <1>
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false                               # <2>
+      matrix:
+        producto: [Base, Prioridades, Premium]       # <3>
+    steps:
+      - run: echo "Compilando ${{ matrix.producto }}"  # <4>
+----
+<1> El nombre de cada job incluye su valor: en la web se ven `Linux (Base)`, `Linux (Prioridades)` y `Linux (Premium)`.
+<2> Por defecto, si un job de la matriz falla, GitHub cancela los demás. Con `false` siguen, y se ve *qué* productos fallan.
+<3> Una variable de la matriz con tres valores: tres jobs, en paralelo.
+<4> Cada job lee su valor con `${{ matrix.producto }}`.
+
+Con dos variables, la matriz hace *todas las combinaciones*:
+
+[source,yaml]
+----
+matrix:
+  sistema: [ubuntu-latest, windows-latest, macos-26]
+  producto: [Base, Prioridades, Premium]     # 3 × 3 = 9 jobs
+  exclude:                                   # quitar una combinación
+    - sistema: windows-latest
+      producto: Prioridades
+  include:                                   # añadir un valor a una combinación
+    - sistema: ubuntu-latest
+      producto: Premium
+      captura: true
+----
+
+En TaskApp cada sistema se compila de forma distinta (Xcode en macOS, SwiftPM en Linux y Windows). Por eso usaremos *un job por sistema*, cada uno con su matriz de productos. Es la tabla de configuraciones del modelo de características, escrita en el pipeline.
+
+=== Expresiones y contextos
+
+Lo que va entre `${{ }}` lo calcula GitHub antes de ejecutar el paso. Los valores salen de *contextos*:
+
+[cols="1,2",options="header"]
+|===
+| Expresión | Valor
+
+| `${{ matrix.producto }}`
+| El valor de la matriz de este job.
+
+| `${{ github.ref_name }}`
+| La rama o la etiqueta que lanzó el workflow (`main`, `v1.0.0`).
+
+| `${{ github.repository }}`
+| `propietario/repositorio`.
+
+| `${{ secrets.DISCORD_WEBHOOK }}`
+| Un secreto del repositorio.
+
+| `${{ needs.linux.result }}`
+| Cómo terminó otro job: `success`, `failure`, `cancelled` o `skipped`.
+|===
+
+Para pasar un valor *calculado en un paso* a los siguientes del mismo job, se escribe en el fichero `$GITHUB_ENV`: `echo "ESQUEMA=TaskApp Premium" >> "$GITHUB_ENV"`.
+
+=== Jobs que esperan a otros: `needs` e `if`
+
+[source,yaml]
+----
+release:
+  needs: [macos, linux, windows]                  # <1>
+  if: startsWith(github.ref, 'refs/tags/v')       # <2>
+
+discord:
+  needs: [macos, linux, windows, release]
+  if: always()                                    # <3>
+----
+<1> `release` empieza cuando han terminado los tres sistemas, y solo si todos han ido bien.
+<2> Y además, solo si el workflow lo ha lanzado una etiqueta `v*`. Si no, el job queda como _skipped_.
+<3> `always()` hace que el aviso salga también cuando algo ha fallado, que es cuando más interesa.
+
+=== Artefactos, caché y releases
+
+Son tres formas de guardar ficheros, con usos distintos:
+
+[cols="1,2,2",options="header"]
+|===
+| | Para qué | Quién lo ve
+
+| *Artefacto*
+| Los resultados de una ejecución: paquetes, capturas, informes.
+| Quien tenga acceso al repositorio, en la página de la ejecución. Caducan (90 días por defecto).
+
+| *Caché*
+| Acelerar: reutilizar `.build` de la ejecución anterior, para no compilar SwiftOpenUI entero cada vez.
+| Nadie: solo la usan los workflows.
+
+| *Release*
+| Publicar una versión para los usuarios.
+| Cualquiera, en la página *Releases* del repositorio. No caduca.
+|===
+
+Una release se asocia a una *etiqueta* de Git. Las versiones siguen el *versionado semántico*: `vMAYOR.MENOR.PARCHE`. Se sube el *parche* al corregir errores (`v1.0.1`), el *menor* al añadir algo compatible (`v1.1.0`) y el *mayor* al romper la compatibilidad (`v2.0.0`).
+
+[source,shell]
+----
+git tag v1.0.0
+git push origin v1.0.0     # este push lanza el workflow y crea la release
+----
+
+=== Secretos y webhooks: avisar en Discord
+
+Un *webhook* es una URL que acepta un mensaje por HTTP (un `POST` con JSON) y hace algo con él. Discord crea uno por canal (*Editar canal → Integraciones → Webhooks*): lo que se envía a esa URL aparece como un mensaje en el canal.
+
+Quien tenga la URL puede escribir en el canal, así que *no puede ir en el código*. Se guarda como secreto del repositorio (*Settings → Secrets and variables → Actions → New repository secret*) y el workflow lo lee con `${{ secrets.DISCORD_WEBHOOK }}`. GitHub lo tapa con `***` si aparece en los logs, y no se lo da a los pull requests que vienen de forks.
+
+== Demostración: el pipeline de TaskApp
+
+Partimos de la sesión 8 con el producto Premium ya creado (el target `TaskApp Premium`, los traits de `Package.swift` y el registro con `#if FechasVencimiento` de la teoría). Todo lo demás es un fichero nuevo: `.github/workflows/productos.yml`. Lo construimos por partes; al final de cada paso se sube y se mira la pestaña *Actions* del repositorio.
+
+=== Paso 1: el primer workflow
+
+Cread la carpeta `.github/workflows/` en la raíz del repositorio (junto a `Package.swift`) y dentro el fichero `productos.yml` con el workflow mínimo de la teoría:
+
+[source,yaml]
+----
+name: Productos
+
+on: push
+
+jobs:
+  saludo:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Saludar
+        run: |
+          echo "Hola desde ${{ runner.os }}"
+          ls
+----
+
+[source,shell]
+----
+git add .github/workflows/productos.yml
+git commit -m "ci: primer workflow"
+git push
+----
+
+En la pestaña *Actions* aparece la ejecución con el mensaje del commit. Entrad en ella, después en el job `saludo` y desplegad el paso *Saludar*: se ve el saludo y la lista de ficheros del repositorio, descargados por `actions/checkout`.
+
+
+=== Paso 2: los productos en macOS
+
+Sustituid el job `saludo` por uno que compile los tres productos con Xcode, guarde cada `.app` y saque una captura de cada una. Cambiad también los eventos:
+
+[source,yaml]
+----
+name: Productos
+
+# Compila todos los productos de la línea en los tres sistemas, publica una
+# release al etiquetar una versión (v1.0.0) y avisa del resultado en Discord.
+on:                                                     # <1>
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  # ---------- macOS: el proyecto de Xcode, un esquema por producto ----------
+  macos:
+    name: macOS (${{ matrix.producto }})
+    runs-on: macos-26                                   # <2>
+    strategy:
+      fail-fast: false            # si falla un producto, los demás siguen
+      matrix:
+        producto: [Base, Prioridades, Premium]          # <3>
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compilar
+        run: |
+          # El esquema de Xcode se llama como el producto («TaskApp Premium»).
+          if [ "${{ matrix.producto }}" = Base ]; then
+            ESQUEMA="TaskApp"
+          else
+            ESQUEMA="TaskApp ${{ matrix.producto }}"
+          fi
+          xcodebuild -project TaskApp.xcodeproj \
+            -scheme "$ESQUEMA" -configuration Release \
+            -destination 'generic/platform=macOS' \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM=   # <4>
+          # ditto comprime la .app conservando su firma y sus enlaces.
+          ditto -c -k --keepParent \
+            "build/Build/Products/Release/$ESQUEMA.app" \
+            "TaskApp-${{ matrix.producto }}-macOS.zip"
+          # Lo que se escribe en $GITHUB_ENV queda como variable para los pasos siguientes.
+          echo "ESQUEMA=$ESQUEMA" >> "$GITHUB_ENV"         # <5>
+      - uses: actions/upload-artifact@v4                # <6>
+        with:
+          name: TaskApp-${{ matrix.producto }}-macOS
+          path: TaskApp-${{ matrix.producto }}-macOS.zip
+          if-no-files-found: error    # si falta el fichero, el job falla
+      - name: Captura de la app                         # <7>
+        run: |
+          open "build/Build/Products/Release/$ESQUEMA.app"
+          sleep 8
+          screencapture -x captura-${{ matrix.producto }}-macOS.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: captura-${{ matrix.producto }}-macOS
+          path: captura-${{ matrix.producto }}-macOS.png
+          if-no-files-found: error    # si falta el fichero, el job falla
+----
+<1> Desde ahora se ejecuta al subir a `main`, al empujar una etiqueta `v*`, en cada pull request y con el botón *Run workflow*. Los commits en otras ramas no gastan minutos hasta que abráis el pull request.
+<2> La única máquina con Xcode.
+<3> La matriz: tres jobs, `macOS (Base)`, `macOS (Prioridades)` y `macOS (Premium)`.
+<4> `generic/platform=macOS` compila para los Mac con Intel y con Apple Silicon. `CODE_SIGN_IDENTITY=-` firma la app sin cuenta de desarrollador (firma _ad hoc_): suficiente para que arranque.
+<5> `ESQUEMA` se calculó en este paso; para usarlo en el paso de la captura hay que pasarlo por `$GITHUB_ENV`.
+<6> Guarda el zip como artefacto, con el nombre del producto y del sistema. Con `if-no-files-found: error`, si el fichero no existe el job falla; sin esa línea solo avisaría y seguiría en verde.
+<7> El runner de macOS tiene escritorio: se abre la app, se espera a que pinte y `screencapture` guarda la pantalla.
+
+Al subirlo, la ejecución tiene tres jobs en paralelo. Cuando terminan, al final de la página de la ejecución aparecen seis artefactos: tres zips y tres capturas. En las capturas se ve la diferencia entre productos: las prioridades solo salen en *Prioridades* y *Premium*.
+
+
+=== Paso 3: los productos en Linux
+
+En Linux no hay Xcode: se usa el paquete de Swift con un trait por producto. Añadid este job debajo de `macos`, al mismo nivel de sangría:
+
+[source,yaml]
+----
+  # ---------- Linux: el paquete de Swift, un trait por producto ----------
+  linux:
+    name: Linux (${{ matrix.producto }})
+    runs-on: ubuntu-latest
+    container: swift:6.3-noble    # imagen oficial con Swift instalado     # <1>
+    strategy:
+      fail-fast: false
+      matrix:
+        producto: [Base, Prioridades, Premium]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Instalar GTK 4
+        run: apt-get update -qq && apt-get install -y -qq libgtk-4-dev      # <2>
+      # Guarda lo compilado (.build) para la próxima vez: solo se recompila lo que cambie.
+      - uses: actions/cache@v4                                              # <3>
+        with:
+          path: .build
+          key: linux-${{ matrix.producto }}-${{ hashFiles('Package.swift', 'Package.resolved') }}
+          restore-keys: linux-${{ matrix.producto }}-
+      - name: Compilar
+        run: |
+          TRAITS=""
+          if [ "${{ matrix.producto }}" != Base ]; then                     # <4>
+            TRAITS="--traits ${{ matrix.producto }}"
+          fi
+          # --static-swift-stdlib mete Swift dentro del ejecutable: solo hace falta GTK 4.
+          swift build -c release --product TaskApp \
+            --static-swift-stdlib $TRAITS
+          # Junto al ejecutable van las carpetas de recursos (*.resources) de SwiftOpenUI.
+          # $GITHUB_WORKSPACE es la carpeta del repositorio en el runner.
+          cd .build/release
+          tar czf "$GITHUB_WORKSPACE/TaskApp-${{ matrix.producto }}-Linux.tar.gz" \
+            TaskApp *.resources                                                # <5>
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TaskApp-${{ matrix.producto }}-Linux
+          path: TaskApp-${{ matrix.producto }}-Linux.tar.gz
+          if-no-files-found: error    # si falta el fichero, el job falla
+      - name: Captura de la app
+        run: |
+          # El runner de Linux no tiene pantalla: Xvfb crea una pantalla virtual.
+          apt-get install -y -qq xvfb imagemagick fonts-dejavu-core
+          Xvfb :99 -screen 0 1024x768x24 &                                  # <6>
+          export DISPLAY=:99 GDK_BACKEND=x11 GSK_RENDERER=cairo
+          sleep 2
+          .build/release/TaskApp &
+          sleep 8
+          import -window root captura-${{ matrix.producto }}-Linux.png    # ImageMagick
+      - uses: actions/upload-artifact@v4
+        with:
+          name: captura-${{ matrix.producto }}-Linux
+          path: captura-${{ matrix.producto }}-Linux.png
+          if-no-files-found: error    # si falta el fichero, el job falla
+----
+<1> El job corre dentro de la imagen oficial de Swift. Es Ubuntu 24.04 («noble») con Swift 6.3 ya instalado.
+<2> SwiftOpenUI dibuja con GTK 4 en Linux. Dentro del contenedor se es administrador: no hace falta `sudo`.
+<3> La caché: si la clave coincide con la de una ejecución anterior, `.build` se restaura y solo se recompila lo que haya cambiado. La clave cambia al cambiar las dependencias (`Package.resolved`); entonces `restore-keys` aprovecha la última caché de ese producto.
+<4> El producto base no lleva trait; los demás, `--traits Prioridades` o `--traits Premium`.
+<5> El paquete lleva el ejecutable y las carpetas `*.resources` de SwiftOpenUI (los iconos). Sin ellas, la app se cierra al arrancar fuera de la carpeta donde se compiló. Se escribe en `$GITHUB_WORKSPACE`, la carpeta del repositorio: `.build/release` es un enlace, y con `../../` el paquete acabaría dentro de `.build`. `tar` conserva el permiso de ejecución, que un zip perdería.
+<6> Xvfb es una pantalla virtual: la app dibuja en ella e `import` (de ImageMagick) la guarda como imagen.
+
+La primera vez, cada job de Linux compila SwiftOpenUI entero. Las siguientes, con la caché, solo lo que haya cambiado.
+
+=== Paso 4: los productos en Windows
+
+Windows tampoco trae Swift: se instala con dos actions de la comunidad. Añadid el job:
+
+[source,yaml]
+----
+  # ---------- Windows: el mismo paquete, con el toolchain de Swift ----------
+  windows:
+    name: Windows (${{ matrix.producto }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        producto: [Base, Prioridades, Premium]
+    defaults:
+      run:
+        shell: pwsh                                     # <1>
+    steps:
+      - uses: actions/checkout@v4
+      - uses: seanmiddleditch/gha-setup-vsdevenv@v5    # <2>
+      - uses: compnerd/gha-setup-swift@v0.3.0          # <3>
+        with:
+          branch: swift-6.3.3-release
+          tag: 6.3.3-RELEASE
+      - uses: actions/cache@v4
+        with:
+          path: .build
+          key: windows-${{ matrix.producto }}-${{ hashFiles('Package.swift', 'Package.resolved') }}
+          restore-keys: windows-${{ matrix.producto }}-
+      - name: Compilar
+        run: |
+          $traits = @()
+          if ("${{ matrix.producto }}" -ne "Base") {
+            $traits = @("--traits", "${{ matrix.producto }}")
+          }
+          swift build -c release --product TaskApp @traits
+          if ($LASTEXITCODE -ne 0) { exit 1 }                                # <4>
+          # El .exe necesita las DLL del runtime de Swift: van en la misma carpeta.
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item .build/release/TaskApp.exe dist/
+          Copy-Item -Recurse .build/release/*.resources dist/    # recursos de SwiftOpenUI
+          $swiftCore = (Get-Command swiftCore.dll).Source                       # <5>
+          Copy-Item "$(Split-Path $swiftCore)/*.dll" dist/
+          Compress-Archive -Path dist/* `
+            -DestinationPath TaskApp-${{ matrix.producto }}-Windows.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TaskApp-${{ matrix.producto }}-Windows
+          path: TaskApp-${{ matrix.producto }}-Windows.zip
+          if-no-files-found: error    # si falta el fichero, el job falla
+      - name: Captura de la app
+        run: |
+          Start-Process dist/TaskApp.exe -WorkingDirectory dist
+          Start-Sleep -Seconds 8
+          # Copia la pantalla a una imagen con las clases de .NET para dibujar.
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing                 # <6>
+          $pantalla = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $imagen = New-Object System.Drawing.Bitmap $pantalla.Width, $pantalla.Height
+          [System.Drawing.Graphics]::FromImage($imagen).CopyFromScreen(0, 0, 0, 0, $imagen.Size)
+          $imagen.Save("$PWD/captura-${{ matrix.producto }}-Windows.png")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: captura-${{ matrix.producto }}-Windows
+          path: captura-${{ matrix.producto }}-Windows.png
+          if-no-files-found: error    # si falta el fichero, el job falla
+----
+<1> Todos los `run` de este job se ejecutan con PowerShell.
+<2> Prepara las herramientas de compilación de Visual Studio, que Swift usa en Windows.
+<3> Instala Swift 6.3.3. Es una action de la comunidad de Swift: lleva sus propios parámetros (`branch`, `tag`).
+<4> En PowerShell, un comando que falla no detiene el paso: se comprueba `$LASTEXITCODE` y se sale con error.
+<5> En Linux metimos Swift dentro del ejecutable; en Windows se copian al lado sus DLL. Se buscan donde las dejó la action de Swift.
+<6> Windows tampoco tiene `screencapture`: se usan las clases de .NET para copiar la pantalla a una imagen.
+
+Con los tres sistemas, la ejecución tiene nueve jobs. Windows es el más lento de los tres.
+
+.La captura de TaskApp Premium en el runner de Windows, delante de sus consolas
+image::s9-ci-premium-windows.png[TaskApp Premium en Windows, con las prioridades, sacada por el paso Captura de la app,width=70%]
+
+
+=== Paso 5: la release
+
+Este job recoge los nueve paquetes y crea la release, solo cuando el workflow lo ha lanzado una etiqueta:
+
+[source,yaml]
+----
+  # ---------- Release: solo al empujar una etiqueta v* ----------
+  release:
+    needs: [macos, linux, windows]                      # <1>
+    if: startsWith(github.ref, 'refs/tags/v')           # <2>
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write             # crear la release necesita escribir en el repositorio   # <3>
+    steps:
+      - uses: actions/download-artifact@v4              # <4>
+        with:
+          pattern: TaskApp-*       # los paquetes, no las capturas
+          path: paquetes
+          merge-multiple: true     # todos los ficheros en la misma carpeta
+      - name: Crear la release
+        env:
+          GH_TOKEN: ${{ github.token }}                 # <5>
+        run: |
+          gh release create "${{ github.ref_name }}" \
+            paquetes/* \
+            --repo "${{ github.repository }}" \
+            --title "TaskApp ${{ github.ref_name }}" \
+            --generate-notes                                              # <6>
+----
+<1> Espera a los nueve jobs. Si uno falla, no hay release: no se publica una versión con un producto roto.
+<2> En un push a `main` o en un pull request, el job aparece como _skipped_.
+<3> Por defecto el workflow solo puede *leer* el repositorio; aquí pide permiso para escribir.
+<4> Descarga los artefactos que subieron los otros jobs. `pattern` elige solo los paquetes.
+<5> GitHub da a cada ejecución un *token* temporal. La herramienta `gh` (ya instalada en el runner) lo lee de `GH_TOKEN`.
+<6> Crea la release con el nombre de la etiqueta, sube los nueve paquetes y escribe las notas a partir de los commits.
+
+=== Paso 6: la primera versión
+
+[source,shell]
+----
+git tag v1.0.0
+git push origin v1.0.0
+----
+
+Cuando termina la ejecución, la página *Releases* del repositorio tiene `TaskApp v1.0.0` con los nueve paquetes. Cada uno se abre de una forma:
+
+* *macOS* (`TaskApp-Premium-macOS.zip`): al descomprimirlo sale `TaskApp Premium.app`. Como no está firmada con una cuenta de desarrollador, macOS la bloquea la primera vez. Se desbloquea en *Ajustes del Sistema → Privacidad y seguridad → Abrir igualmente*, o desde la terminal: `xattr -dr com.apple.quarantine "TaskApp Premium.app"`.
+* *Linux* (`TaskApp-Premium-Linux.tar.gz`): hace falta GTK 4 (`sudo apt install libgtk-4-1`). Después, `tar xzf TaskApp-Premium-Linux.tar.gz` y `./TaskApp`.
+* *Windows* (`TaskApp-Premium-Windows.zip`): descomprimid la carpeta entera (el `.exe` necesita las DLL y las carpetas de al lado) y abrid `TaskApp.exe`. Si SmartScreen avisa, *Más información → Ejecutar de todas formas*.
+
+
+
+=== Paso 7: avisar en Discord
+
+El último job manda un mensaje al canal del equipo cada vez que se ejecuta el pipeline: si todo compila, si algo ha fallado o si hay una versión nueva. Hay que hacer cuatro cosas, en este orden.
+
+==== 1. Crear el webhook en Discord
+
+Hace falta el permiso *Gestionar webhooks* en el servidor (quien crea el servidor lo tiene).
+
+. Pasad el ratón por el canal y pulsad la rueda ⚙ (*Editar canal*).
+. *Integraciones* → *Webhooks* → *Nuevo webhook*.
+. Cambiadle el nombre (por ejemplo, «TaskApp CI») y comprobad que el canal es el bueno.
+. *Copiar URL del webhook*. Tiene esta forma:
++
+----
+https://discord.com/api/webhooks/1234567890/AbCdEf...
+----
+
+[WARNING]
+====
+Quien tenga esa URL puede escribir en el canal. No la pongáis en el código, en un commit ni en un chat. Si se os escapa, borrad el webhook en Discord y cread otro.
+====
+
+==== 2. Probarlo desde la terminal
+
+Antes de tocar GitHub, comprobad que el webhook funciona. En macOS o Linux:
+
+[source,shell]
+----
+curl -H "Content-Type: application/json" \
+     -d '{"content": "Hola desde la terminal"}' \
+     "https://discord.com/api/webhooks/1234567890/AbCdEf..."
+----
+
+En Windows, con PowerShell:
+
+[source,powershell]
+----
+Invoke-RestMethod -Method Post -ContentType "application/json" `
+    -Body '{"content": "Hola desde PowerShell"}' `
+    -Uri "https://discord.com/api/webhooks/1234567890/AbCdEf..."
+----
+
+Si el mensaje aparece en el canal, el webhook está bien. Es lo mismo que hará el workflow, pero con un mensaje más completo.
+
+==== 3. Guardar la URL como secreto en GitHub
+
+. En el repositorio: *Settings* → *Secrets and variables* → *Actions*.
+. *New repository secret*.
+. *Name*: `DISCORD_WEBHOOK`. *Secret*: la URL del webhook. *Add secret*.
+
+Una vez guardado, nadie puede volver a leerlo, ni siquiera vosotros: solo se puede reemplazar o borrar. Para crear secretos hay que ser administrador del repositorio; si no lo sois, pedídselo a quien lo sea.
+
+==== 4. El job que avisa
+
+Va al final de `.github/workflows/productos.yml`:
+
+[source,yaml]
+----
+  # ---------- Aviso en Discord: siempre, haya ido bien o mal ----------
+  discord:
+    needs: [macos, linux, windows, release]               # <1>
+    if: always()                                          # <2>
+    runs-on: ubuntu-latest
+    env:
+      DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}     # <3>
+    steps:
+      - uses: actions/download-artifact@v4                # <4>
+        continue-on-error: true    # si macOS ha fallado no hay captura, pero se avisa igual
+        with:
+          name: captura-Premium-macOS
+      - name: Avisar
+        run: |
+          icono() { [ "$1" = success ] && echo "✅" || { [ "$1" = skipped ] && echo "⏭️" || echo "❌"; }; }
+          if [ "${{ contains(needs.*.result, 'failure') }}" = true ]; then   # <5>
+            TITULO="❌ Algún producto ha fallado"; COLOR=15158332
+          else
+            TITULO="✅ Todos los productos compilan"; COLOR=3066993
+          fi
+          ENLACE="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          if [ "${{ needs.release.result }}" = success ]; then             # <6>
+            TITULO="🚀 Nueva versión ${{ github.ref_name }}"
+            ENLACE="${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ github.ref_name }}"
+          fi
+          # jq construye el JSON y escapa los textos (comillas, saltos de línea...).
+          jq -n --arg titulo "$TITULO" --arg enlace "$ENLACE" --argjson color $COLOR \
+            --arg repo "${{ github.repository }}" --arg rama "${{ github.ref_name }}" \
+            --arg autor "${{ github.actor }}" \
+            --arg macos "$(icono ${{ needs.macos.result }})" \
+            --arg linux "$(icono ${{ needs.linux.result }})" \
+            --arg windows "$(icono ${{ needs.windows.result }})" \
+            '{username: "GitHub Actions", embeds: [{
+                title: $titulo, url: $enlace, color: $color,
+                description: "\($repo) · \($rama) · \($autor)",
+                fields: [
+                  {name: "macOS", value: $macos, inline: true},
+                  {name: "Linux", value: $linux, inline: true},
+                  {name: "Windows", value: $windows, inline: true}
+                ]}]}' > aviso.json                                         # <7>
+          # Si hay captura, el mensaje la muestra (se adjunta y se cita como attachment://).
+          ADJUNTO=()
+          if [ -f captura-Premium-macOS.png ]; then                        # <8>
+            jq '.embeds[0].image = {url: "attachment://captura-Premium-macOS.png"}' aviso.json > tmp.json && mv tmp.json aviso.json
+            ADJUNTO=(-F "files[0]=@captura-Premium-macOS.png")
+          fi
+          cat aviso.json
+          if [ -z "$DISCORD_WEBHOOK" ]; then                               # <9>
+            echo "No hay secreto DISCORD_WEBHOOK: no se envía el aviso."
+            exit 0
+          fi
+          curl -fsS -F "payload_json=<aviso.json" "${ADJUNTO[@]}" \
+            "$DISCORD_WEBHOOK"                                            # <10>
+----
+<1> Espera a todos los demás jobs, también a la release.
+<2> Y se ejecuta *siempre*: aunque alguno haya fallado o la release se haya saltado.
+<3> El secreto pasa a ser una variable de entorno del job. En los logs saldría como `+***+`.
+<4> Recupera la captura de Premium en macOS que subió otro job. Si no existe, el paso falla pero el job sigue (`continue-on-error`).
+<5> `needs.*.result` son los resultados de todos los jobs de `needs`. Si alguno es `failure`, el mensaje sale en rojo.
+<6> Si la release se ha creado, el mensaje anuncia la versión y enlaza a su página.
+<7> Discord acepta *embeds*: mensajes con título, enlace, color y campos. Aquí, un campo por sistema con ✅ o ❌.
+<8> Con la captura, el mensaje enseña cómo se ve el producto.
+<9> Si el repositorio no tiene el secreto (por ejemplo, en un fork), no falla: lo dice y termina.
+<10> El envío: el JSON y la imagen van como un formulario (`-F`). `-f` hace que `curl` falle si Discord rechaza el mensaje.
+
+==== Probarlo
+
+* Subid un commit a `main`: llega un ✅ con los tres sistemas y la captura.
+* Empujad una etiqueta (`git tag v1.0.0 && git push origin v1.0.0`): llega «🚀 Nueva versión v1.0.0», que enlaza a la release.
+* Romped un producto a propósito (por ejemplo, un error dentro de `#if FechasVencimiento`): llega un ❌ en Premium y los demás siguen en ✅.
+
+[TIP]
+====
+*Sin workflow.* Discord también entiende directamente los avisos de GitHub si a la URL del webhook se le añade `/github` al final. En el repositorio: *Settings* → *Webhooks* → *Add webhook*. Como *Payload URL*, la del webhook terminada en `/github`; como *Content type*, `application/json`; y elegid los eventos (pushes, pull requests, releases). Avisa de lo que pasa en el repositorio, pero no de si los productos compilan: para eso hace falta el workflow.
+====
+
+== Actividad: BookApp como línea de productos
+
+=== Qué hay que hacer
+
+. *Un producto Premium.* Escribid la tabla de productos y características de BookApp (como la de la teoría) y llevadla al código: un target por producto en Xcode y un trait por característica en `Package.swift`. Cada producto registra solo los plugins de sus características.
+. *El workflow con la matriz de vuestros productos*, al menos en macOS y en el sistema que use el equipo. Cada job sube su paquete y una captura.
+. *La primera versión:* etiqueta `v1.0.0` y release con los paquetes de todos los productos.
+. *El aviso en Discord:* vuestro canal recibe un mensaje en cada push a `main` y en cada versión.
+
+=== Comprobad vuestro diseño
+
+* Compilad un producto que *no* tenga un plugin: ¿aparece en algún sitio su vista o su ajuste?
+* Romped a propósito el código de una característica: ¿qué jobs fallan? ¿Llega el aviso en rojo? ¿Se crea la release?
+* Subid un commit que no cambie las dependencias: en el log del paso de la caché, ¿se ha restaurado `.build`?
+* ¿Coincide la matriz del workflow con la tabla de productos y características?
+
+== Entregable y criterios de revisión
+
+* El enlace a una ejecución en verde con todos los productos.
+* La release `v1.0.0` con los paquetes.
+* Capturas de Discord con un aviso en verde y otro en rojo.
+* La tabla de productos y características, junto a la matriz del workflow.
+
+[cols="1,3",options="header"]
+|===
+| Qué se evalúa | Qué debéis demostrar
+
+| *Productos*
+| Cada producto registra solo los plugins de sus características; el producto base compila sin ellos.
+
+| *Matriz*
+| Un job por producto y sistema, sin copiar y pegar; un fallo en uno no cancela los demás.
+
+| *Entrega*
+| La etiqueta crea la release con un paquete por producto, y no se crea si algo falla.
+
+| *Aviso*
+| El secreto no aparece en el código y el canal recibe los avisos, también los de error.
+|===

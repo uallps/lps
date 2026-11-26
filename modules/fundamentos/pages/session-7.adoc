@@ -41,7 +41,7 @@ a| .Ajustes en Linux: sin elección, siempre JSON
 image::s7-linux-ajustes.png[Ajustes en Linux, sin la sección Almacenamiento]
 |===
 
-== Teoría (40 min)
+== Teoría
 
 === La línea de productos evoluciona
 
@@ -228,7 +228,7 @@ R -> P : didDeleteTask(id:)
 * *Después* (`didDeleteTask`) ya solo queda el `id`: sirve para registrar lo que ha pasado o limpiar otras cosas.
 * El ViewModel solo conoce el registro. Un segundo plugin de datos recibiría los mismos avisos sin cambiar una línea del ViewModel: *abierto para extensión, cerrado para modificación*.
 
-== Demostración, parte 1: TaskApp con SwiftData (45 min)
+== Demostración, parte 1: TaskApp con SwiftData
 
 Partimos de la sesión 6. Los ficheros nuevos van en `Infrastructure/Persistence/`. Como el proyecto de Xcode usa carpetas sincronizadas, basta con crear los ficheros en esa carpeta.
 
@@ -615,7 +615,7 @@ sqlite3 TaskApp.store 'select ZPOSITION, ZTITLE, ZISCOMPLETED from ZTASKENTITY o
 Cada `TaskEntity` es una fila de la tabla `ZTASKENTITY`, y cada propiedad una columna con el prefijo `Z`. Son nombres que pone Core Data, que es quien guarda por debajo.
 ====
 
-== Demostración, parte 2: la fecha de vencimiento como plugin de datos (45 min)
+== Demostración, parte 2: la fecha de vencimiento como plugin de datos
 
 Seguimos con el proyecto de la parte 1. Los ficheros nuevos van en `Infrastructure/Plugins/` y en `Features/DueDate/` (con sus carpetas `Models/`, `Storage/` y `Views/`).
 
@@ -1166,7 +1166,7 @@ image::s7-macos-lista-fecha.png[Lista de tareas en macOS con la fecha de vencimi
 
 En macOS, con el sandbox de la app, los ficheros están en `~/Library/Containers/es.ual.TaskApp/Data/Documents/`; en Linux y Windows, en la carpeta Documentos del usuario.
 
-== Actividad: SwiftData y un plugin de datos en BookApp (1 h 30 min)
+== Actividad: SwiftData y un plugin de datos en BookApp
 
 === Qué hay que hacer
 

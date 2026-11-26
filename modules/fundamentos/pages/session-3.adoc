@@ -386,7 +386,7 @@ note on link: Los recordatorios requieren una fecha de vencimiento
 ----
 
 
-== Actividad 1: crear el modelo de características de BookApp (1 hora)
+== Actividad 1: crear el modelo de características de BookApp
 
 Ahora debéis hacer *el mismo análisis* que acabamos de ver con TaskApp Pro, pero sobre vuestro proyecto *BookApp*.
 

@@ -45,7 +45,7 @@ a| .De vuelta en la lista (Linux)
 image::s5-taskapp-linux-vuelta.png[La lista en Linux con los cambios]
 |===
 
-== Teoría: Navegación, paso de datos y Git Flow (30 min)
+== Teoría: Navegación, paso de datos y Git Flow
 
 === Navegar entre pantallas
 
@@ -130,7 +130,7 @@ En nuestro proyecto cada característica (F1, F2… y las originales) tiene su r
 * *`project.pbxproj` y `Package.swift` los tocará todo el mundo.* Cada característica que se compile aparte añade un target en Xcode y un trait en `Package.swift`, así que son los ficheros donde más conflictos aparecerán al integrar. Se resuelven conservando lo de las dos ramas.
 * *Los ficheros nuevos no tocan el proyecto.* Gracias a la carpeta sincronizada, añadir un `.swift` dentro de `TaskApp/` no cambia `project.pbxproj`, así que no genera conflictos.
 
-== Demostración: detalle de tarea en TaskApp Pro (1 h 15 min)
+== Demostración: detalle de tarea en TaskApp Pro
 
 Partimos del proyecto de la sesión 4. Añadimos una pantalla de detalle para editar una tarea y la navegación hasta ella. Todo va en `Core/Views/` y se compila igual en los dos productos.
 
@@ -290,7 +290,7 @@ git merge --no-ff feature/task-editing
 git log --oneline --graph
 ----
 
-== Actividad: detalle de libro en BookApp (1 h 45 min)
+== Actividad: detalle de libro en BookApp
 
 Añadid a *BookApp* una pantalla de detalle y la navegación hasta ella, y trabajad en ramas de Git.
 

@@ -37,7 +37,7 @@ a| .Ajustes con el interruptor del plugin (Linux)
 image::s8-linux-ajustes.png[Ajustes en Linux con Mostrar fechas de vencimiento]
 |===
 
-== Teoría (30 min)
+== Teoría
 
 === El problema: vistas acopladas
 
@@ -127,14 +127,129 @@ associatedtype RowContent: View                    // cada plugin dirá cuál es
 func taskRowView(for task: Task) -> RowContent
 
 // En DueDatePlugin, Swift deduce RowContent a partir del cuerpo:
-func taskRowView(for task: Task) -> some View { DueDateRowView(date: …) }
+func taskRowView(for task: Task) -> some View { DueDateRowView(date: dueDate(for: task.id)) }
 ----
 
-`@ViewBuilder` en el requisito permite que las implementaciones usen `if`, varias vistas seguidas, etc., como en un `body`.
+==== Paso a paso: un hueco con nombre
+
+Pensad en las cajas de una mudanza. Un protocolo `Caja` no sabe qué habrá dentro de cada caja; solo sabe que habrá *algo*, y a ese algo le pone nombre: `Contenido`.
+
+[source,swift]
+----
+struct Zapato {}; struct Libro {}
+
+protocol Caja {
+    associatedtype Contenido            // el hueco, con nombre
+    func abrir() -> Contenido
+}
+struct CajaDeZapatos: Caja {
+    func abrir() -> Zapato { Zapato() } // Contenido = Zapato
+}
+struct CajaDeLibros: Caja {
+    func abrir() -> Libro { Libro() }   // Contenido = Libro
+}
+----
+
+. *El protocolo deja un hueco:* «toda caja tiene un `Contenido`; cuál, ya lo diréis».
+. *Cada caja lo rellena:* la de zapatos guarda `Zapato`; la de libros, `Libro`.
+. *Swift lo deduce solo:* mira qué devuelve `abrir()`. No hay que escribir `Contenido = Zapato`.
+
+[cols="1,1,1,2",options="header"]
+|===
+| | El protocolo | El hueco | Quién lo rellena, y con qué
+
+| En el ejemplo | `Caja` | `Contenido` | `CajaDeZapatos` → `Zapato`
+| En TaskApp | `ViewPlugin` | `RowContent` | `DueDatePlugin` → `DueDateRowView`
+|===
+
+=== `@ViewBuilder`: métodos que se escriben como un `body`
+
+En el `body` de una vista escribimos varias vistas seguidas, o un `if`, sin `return`. Por ejemplo, el detalle de la fecha pone un interruptor y, debajo, el selector solo si hay fecha:
+
+[source,swift]
+----
+struct DueDateDetailView: View {
+    @Binding var dueDate: Date?
+
+    var body: some View {
+        Toggle("Fecha de vencimiento", isOn: Binding(   // una vista
+            get: { dueDate != nil },
+            set: { dueDate = $0 ? Date() : nil }
+        ))
+        if let date = dueDate {                         // y otra, solo a veces
+            DatePicker("Vence", selection: Binding(
+                get: { date },
+                set: { dueDate = $0 }
+            ))
+        }
+    }
+}
+----
+
+Funciona porque el protocolo `View` declara `body` con el atributo `@ViewBuilder`. Ese atributo convierte las vistas sueltas y los `if` del cuerpo en *una sola vista* que las agrupa. Un método normal no lo tiene. Lo vemos con una vista más sencilla, que guarda su estado con `@State`:
+
+[source,swift]
+----
+struct DetalleDeFecha: View {
+    @State private var conFecha = false
+    @State private var fecha = Date()
+
+    var body: some View {
+        Form { detalle() }
+    }
+
+    @ViewBuilder                                        // sin esta línea, no compila
+    func detalle() -> some View {
+        Toggle("Fecha de vencimiento", isOn: $conFecha)
+        if conFecha {
+            DatePicker("Vence", selection: $fecha)
+        }
+    }
+}
+----
+
+Si se quita `@ViewBuilder`, el compilador se queja: `function declares an opaque return type, but has no return statements in its body`. El método tiene dos vistas sueltas y ningún `return`, y no sabe cuál devolver.
+
+Con `@ViewBuilder` se puede escribir:
+
+* varias vistas seguidas, que se muestran una debajo de otra;
+* `if`, `if let`, `if … else` y `switch`, para mostrar unas vistas u otras;
+* nada de `return`: cada línea que es una vista forma parte del resultado.
+
+Los bucles no: para repetir vistas se usa `ForEach`.
+
+En `ViewPlugin` ponemos `@ViewBuilder` *en los requisitos del protocolo*. Así, cada plugin que los implementa lo recibe sin escribirlo, siempre que su cuerpo no use `return`: quien escribe un plugin nuevo puede usar `if` y varias vistas sin acordarse del atributo.
+
+==== Paso a paso: una caja o una bolsa
+
+* *Un método normal es una caja:* cabe *una* vista, y hay que decir cuál con `return`. Con un `Toggle` y un `DatePicker` sueltos, Swift no sabe cuál devolver y da error.
+* *Con `@ViewBuilder` es una bolsa:* metéis varias vistas, una detrás de otra, y algunas solo «si…». Al final Swift cierra la bolsa: *una sola vista* con todas dentro.
+
+Ya lo usáis sin saberlo: `body` lleva `@ViewBuilder`, y por eso nunca escribís `return` en un `body`. En un método hay que pedirlo poniendo `@ViewBuilder` delante; en `ViewPlugin` ya está puesto en el protocolo.
 
 === Borrado de tipo: `AnyView`
 
 Cada plugin devuelve un tipo distinto (`DueDateRowView`, `TagsView`…), pero un `ForEach` necesita una lista de *un solo* tipo. `AnyView` envuelve cualquier vista en un tipo común: se pierde la información del tipo concreto (de ahí *borrado de tipo*) a cambio de poder guardarlas juntas. Tiene un pequeño coste, aceptable para unas pocas vistas por fila.
+
+==== Paso a paso: cajas iguales por fuera
+
+. Una lista guarda cosas de *un solo tipo*: `[1, 2, 3]` es una lista de `Int`. Si se mezclan tipos, Swift no sabe qué lista es:
++
+[source,swift]
+----
+let vistas = [Text("Hoy"), Image(systemName: "tag")]
+// error: heterogeneous collection literal could only be inferred to '[Any]'
+----
+. `AnyView` envuelve cualquier vista. Por fuera, todas son `AnyView`:
++
+[source,swift]
+----
+let vistas = [AnyView(Text("Hoy")), AnyView(Image(systemName: "tag"))]
+// vistas es [AnyView]: una lista de un solo tipo
+----
+. En TaskApp lo hace el registro: cada plugin devuelve su vista, el registro la envuelve en `AnyView` y la fila las recorre con `ForEach`.
+
+Como en una mudanza: dentro de cada caja hay algo distinto, pero todas son iguales por fuera y se apilan igual.
 
 === Los patrones del sistema de plugins
 
@@ -177,7 +292,7 @@ Cada plugin devuelve un tipo distinto (`DueDateRowView`, `TagsView`…), pero un
 | Un único punto de consulta; N plugins sin cambiar el núcleo; el orden es el de registro.
 |===
 
-== Demostración: TaskApp con plugins de vista (1 h 15 min)
+== Demostración: TaskApp con plugins de vista
 
 Partimos de la sesión 7. Solo hay un fichero nuevo, `Infrastructure/Plugins/ViewPlugin.swift`; lo demás son cambios en el registro, en el plugin y en las vistas del núcleo.
 
@@ -616,7 +731,7 @@ La app debe comportarse *exactamente* igual que al terminar la sesión 7: es una
 . Borrar una tarea con fecha: su fecha desaparece de `due-dates.json` (el observador de la sesión 7 sigue funcionando).
 . Comentar la línea `PluginRegistry.shared.register(...)` y ejecutar: la app funciona sin fechas y sin su ajuste.
 
-== Actividad: plugins de vista en BookApp (1 h 45 min)
+== Actividad: plugins de vista en BookApp
 
 === Qué hay que hacer
 

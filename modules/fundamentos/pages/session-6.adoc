@@ -40,7 +40,7 @@ a| .Ajustes (Linux)
 image::s6-linux-ajustes.png[Pantalla de Ajustes en Linux]
 |===
 
-== Teoría (30 min)
+== Teoría
 
 === La persistencia es un punto de variación
 
@@ -114,7 +114,7 @@ Cada sistema lo guarda en un fichero de preferencias de la app: en macOS, un `.p
 
 Una *extensión* añade propiedades o métodos a un tipo que ya existe, sin tocar su código: `extension Color { static let taskAccent = … }`. Es la forma habitual de escribir el *tema* de una app en SwiftUI: colores y estilos en un solo fichero, que las vistas usan sin repetir modificadores.
 
-== Demostración: TaskApp con persistencia y Ajustes (1 h 15 min)
+== Demostración: TaskApp con persistencia y Ajustes
 
 Partimos de la sesión 5. Los ficheros nuevos van en `Infrastructure/Persistence/`, `Features/Settings/Views/` y `Application/`.
 
@@ -448,7 +448,7 @@ Text("Prioridad: \(priority.rawValue)")
 
 En macOS, con los dos schemes; en Linux y Windows, con `swift run TaskApp` y `swift run --traits Prioridades TaskApp`.
 
-== Actividad: persistencia y Ajustes en BookApp (1 h 45 min)
+== Actividad: persistencia y Ajustes en BookApp
 
 === Qué hay que hacer
 
