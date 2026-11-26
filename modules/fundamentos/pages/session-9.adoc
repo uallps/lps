@@ -426,9 +426,209 @@ Quien tenga la URL puede escribir en el canal, así que *no puede ir en el códi
 
 == Demostración: el pipeline de TaskApp
 
-Partimos de la sesión 8 con el producto Premium ya creado (el target `TaskApp Premium`, los traits de `Package.swift` y el registro con `#if FechasVencimiento` de la teoría). Todo lo demás es un fichero nuevo: `.github/workflows/productos.yml`. Lo construimos por partes; al final de cada paso se sube y se mira la pestaña *Actions* del repositorio.
+Partimos de la sesión 8. Primero creamos el tercer producto, *TaskApp Premium*. Después, todo lo demás es un fichero nuevo: `.github/workflows/productos.yml`. Lo construimos por partes; al final de cada paso se sube y se mira la pestaña *Actions* del repositorio.
 
-=== Paso 1: el primer workflow
+=== Paso 1: el producto Premium
+
+Llevamos al código la tabla de productos de la teoría. Hasta ahora el plugin de fechas se registraba siempre; desde este paso solo lo registra el producto que lleva la característica *Fechas de vencimiento*.
+
+*En Xcode, un target más.* Se hace igual que el target `TaskApp Prioridades` de la sesión 4:
+
+. Seleccionad el proyecto en el navegador. En la lista *TARGETS*, clic derecho sobre `TaskApp Prioridades` y *Duplicate*.
+. Xcode crea el target `TaskApp Prioridades copy`. Seleccionadlo, pulsad Intro y renombradlo a `TaskApp Premium`.
+. En la pestaña *Build Settings* del target nuevo, buscad `Active Compilation Conditions` y escribid `Premium Prioridades FechasVencimiento` en *Debug* y en *Release*.
+. En la pestaña *General*, cambiad el *Bundle Identifier* a `es.ual.TaskApp.Premium`.
+
+Xcode crea el scheme `TaskApp Premium`, con el nombre del target. Es el que usará el pipeline en macOS.
+
+*En `Package.swift`, un trait por característica y otro por producto:*
+
+[source,swift]
+----
+// swift-tools-version: 6.2
+// Paquete para Linux y Windows. Compila la MISMA carpeta TaskApp/ que usa Xcode
+// (en Mac se abre TaskApp.xcodeproj y se usa el SwiftUI de Apple).
+import PackageDescription
+
+#if os(Linux)
+let backend: Target.Dependency = .product(name: "BackendGTK4", package: "SwiftOpenUI")
+#elseif os(Windows)
+let backend: Target.Dependency = .product(name: "BackendWin32", package: "SwiftOpenUI")
+#else
+let backend: Target.Dependency? = nil
+#endif
+
+let package = Package(
+    name: "TaskApp",
+    // Características y productos de la línea: cada trait activo es una variable de
+    // compilación (#if Prioridades). En Xcode, el mismo papel lo cumple un target por producto.
+    traits: [
+        .trait(name: "Prioridades", description: "Característica opcional: prioridad de la tarea"),
+        .trait(name: "FechasVencimiento", description: "Característica opcional: plugin de fechas de vencimiento"), // <1>
+        // Un producto es una selección de características.
+        .trait(name: "Premium", description: "Producto Premium: prioridades y fechas de vencimiento",
+               enabledTraits: ["Prioridades", "FechasVencimiento"]), // <2>
+    ],
+    dependencies: [
+        .package(url: "https://github.com/uallps/SwiftOpenUI.git", branch: "uallps"),
+    ],
+    targets: [
+        // Sustituye al SwiftUI de Apple: `import SwiftUI` trae SwiftOpenUI y su backend.
+        .target(
+            name: "SwiftUI",
+            dependencies: [.product(name: "SwiftOpenUI", package: "SwiftOpenUI")] + [backend].compactMap { $0 },
+            path: "Compat/SwiftUI"
+        ),
+        // Mismos ajustes de Swift que el proyecto de Xcode.
+        .executableTarget(
+            name: "TaskApp",
+            dependencies: ["SwiftUI"],
+            path: "TaskApp",
+            exclude: ["Assets.xcassets"],
+            swiftSettings: [
+                .swiftLanguageMode(.v5),
+                .defaultIsolation(MainActor.self),
+                .enableUpcomingFeature("NonisolatedNonsendingByDefault"),
+                .enableUpcomingFeature("InferIsolatedConformances"),
+                .enableUpcomingFeature("MemberImportVisibility"),
+            ]
+        ),
+    ]
+)
+----
+<1> La característica nueva: activa `#if FechasVencimiento`.
+<2> `enabledTraits` hace que el trait del producto active los de sus características. `--traits Premium` equivale a `--traits Prioridades,FechasVencimiento`, y además activa `#if Premium`.
+
+*En `Application/TaskApp.swift`, el producto decide qué plugins registra:*
+
+[source,swift]
+----
+import SwiftUI
+
+@main
+struct TaskApp: App {
+    /// Una sola configuración para toda la app: la comparten Tareas y Ajustes.
+    @State private var config: AppConfig
+    @State private var selection: String? = "tareas"
+
+    /// Los plugins se crean y se registran una sola vez, al arrancar la app.
+    /// Es el único sitio del código que nombra cada plugin. Cada producto registra
+    /// los plugins de sus características: el producto base no registra ninguno.
+    init() {
+        let config = AppConfig()
+#if FechasVencimiento
+        PluginRegistry.shared.register(DueDatePlugin(config: config)) // <1>
+#endif
+        _config = State(wrappedValue: config)
+    }
+
+    var body: some Scene {
+        WindowGroup {
+#if os(iOS)
+            TabView {
+                TaskListView(storageProvider: config.storageType.makeProvider())
+                    // Las pestañas conservan su estado: al cambiar de almacenamiento se rehace la lista.
+                    .id(config.storageType)
+                    .tabItem { Label("Tareas", systemImage: "checklist") }
+                SettingsView()
+                    .tabItem { Label("Ajustes", systemImage: "gearshape") }
+            }
+            .environment(config)
+#else
+            NavigationSplitView {
+                List(selection: $selection) {
+                    NavigationLink(value: "tareas") {
+                        Label("Tareas", systemImage: "checklist")
+                    }
+                    NavigationLink(value: "ajustes") {
+                        Label("Ajustes", systemImage: "gearshape")
+                    }
+                }
+            } detail: {
+                switch selection {
+                case "tareas":
+                    // La lista se crea al elegir Tareas, con el almacenamiento elegido en Ajustes.
+                    TaskListView(storageProvider: config.storageType.makeProvider())
+                case "ajustes":
+                    SettingsView()
+                default:
+                    Text("Elige una opción")
+                }
+            }
+            .environment(config)
+#endif
+        }
+    }
+}
+----
+<1> La única línea que cambia: el registro del plugin queda dentro de `#if FechasVencimiento`. Las vistas del núcleo no cambian, porque desde la sesión 8 piden las vistas al registro sin saber qué plugins hay.
+
+*En `Features/Settings/Views/SettingsView.swift`, un aviso para el producto base:*
+
+[source,swift]
+----
+import SwiftUI
+
+/// Pantalla de Ajustes: activa o desactiva las características en ejecución.
+struct SettingsView: View {
+    @Environment(AppConfig.self) private var config
+
+    var body: some View {
+        @Bindable var config = config
+        // Los ajustes de los plugins (por ejemplo, «Mostrar fechas de vencimiento»).
+        let pluginSettings = PluginRegistry.shared.settingsViews() // <1>
+        Form {
+            Section(header: Text("Características")) {
+                ForEach(pluginSettings) { pluginView in
+                    pluginView.view
+                }
+#if Prioridades
+                Toggle("Mostrar prioridades", isOn: $config.showPriorities)
+#else
+                // Un producto sin características opcionales (el producto base).
+                if pluginSettings.isEmpty { // <2>
+                    Text("Este producto no tiene características opcionales.")
+                        .taskCaption()
+                }
+#endif
+            }
+#if canImport(SwiftData)
+            // Solo en Apple hay dónde elegir; en Linux y Windows las tareas van siempre en JSON.
+            Section(header: Text("Almacenamiento")) {
+                Picker("Guardar las tareas en", selection: $config.storageType) {
+                    ForEach(StorageType.allCases) { type in
+                        Text(type.rawValue).tag(type)
+                    }
+                }
+            }
+#endif
+        }
+        .navigationTitle("Ajustes")
+    }
+}
+----
+<1> Las vistas de ajustes de los plugins se piden una vez y se guardan en una constante, porque se usan dos veces: para mostrarlas y para saber si hay alguna.
+<2> En el producto base no hay prioridades ni plugins, y la sección «Características» saldría vacía.
+
+Probad los tres productos antes de seguir:
+
+[source,shell]
+----
+swift run TaskApp                        # producto base: sin prioridades ni fechas
+swift run --traits Prioridades TaskApp   # TaskApp Prioridades: sin fechas
+swift run --traits Premium TaskApp       # TaskApp Premium: prioridades y fechas
+----
+
+En macOS, lanzad los schemes `TaskApp`, `TaskApp Prioridades` y `TaskApp Premium`. Solo Premium muestra las fechas de vencimiento y su interruptor en Ajustes.
+
+[source,shell]
+----
+git add .
+git commit -m "feat: producto TaskApp Premium"
+git push
+----
+
+=== Paso 2: el primer workflow
 
 Cread la carpeta `.github/workflows/` en la raíz del repositorio (junto a `Package.swift`) y dentro el fichero `productos.yml` con el workflow mínimo de la teoría:
 
@@ -459,7 +659,7 @@ git push
 En la pestaña *Actions* aparece la ejecución con el mensaje del commit. Entrad en ella, después en el job `saludo` y desplegad el paso *Saludar*: se ve el saludo y la lista de ficheros del repositorio, descargados por `actions/checkout`.
 
 
-=== Paso 2: los productos en macOS
+=== Paso 3: los productos en macOS
 
 Sustituid el job `saludo` por uno que compile los tres productos con Xcode, guarde cada `.app` y saque una captura de cada una. Cambiad también los eventos:
 
@@ -533,7 +733,7 @@ jobs:
 Al subirlo, la ejecución tiene tres jobs en paralelo. Cuando terminan, al final de la página de la ejecución aparecen seis artefactos: tres zips y tres capturas. En las capturas se ve la diferencia entre productos: las prioridades solo salen en *Prioridades* y *Premium*.
 
 
-=== Paso 3: los productos en Linux
+=== Paso 4: los productos en Linux
 
 En Linux no hay Xcode: se usa el paquete de Swift con un trait por producto. Añadid este job debajo de `macos`, al mismo nivel de sangría:
 
@@ -602,7 +802,7 @@ En Linux no hay Xcode: se usa el paquete de Swift con un trait por producto. Añ
 
 La primera vez, cada job de Linux compila SwiftOpenUI entero. Las siguientes, con la caché, solo lo que haya cambiado.
 
-=== Paso 4: los productos en Windows
+=== Paso 5: los productos en Windows
 
 Windows tampoco trae Swift: se instala con dos actions de la comunidad. Añadid el job:
 
@@ -681,7 +881,7 @@ Con los tres sistemas, la ejecución tiene nueve jobs. Windows es el más lento 
 image::s9-ci-premium-windows.png[TaskApp Premium en Windows, con las prioridades, sacada por el paso Captura de la app,width=70%]
 
 
-=== Paso 5: la release
+=== Paso 6: la release
 
 Este job recoge los nueve paquetes y crea la release, solo cuando el workflow lo ha lanzado una etiqueta:
 
@@ -717,7 +917,7 @@ Este job recoge los nueve paquetes y crea la release, solo cuando el workflow lo
 <5> GitHub da a cada ejecución un *token* temporal. La herramienta `gh` (ya instalada en el runner) lo lee de `GH_TOKEN`.
 <6> Crea la release con el nombre de la etiqueta, sube los nueve paquetes y escribe las notas a partir de los commits.
 
-=== Paso 6: la primera versión
+=== Paso 7: la primera versión
 
 [source,shell]
 ----
@@ -733,7 +933,7 @@ Cuando termina la ejecución, la página *Releases* del repositorio tiene `TaskA
 
 
 
-=== Paso 7: avisar en Discord
+=== Paso 8: avisar en Discord
 
 El último job manda un mensaje al canal del equipo cada vez que se ejecuta el pipeline: si todo compila, si algo ha fallado o si hay una versión nueva. Hay que hacer cuatro cosas, en este orden.
 
