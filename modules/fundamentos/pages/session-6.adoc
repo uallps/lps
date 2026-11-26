@@ -198,10 +198,17 @@ final class MockStorageProvider: StorageProvider { // <5>
 
 [source,swift]
 ----
+import Foundation
+import Observation
+
 @Observable
 final class TaskListViewModel {
     /// Cada cambio en la lista (marcar, añadir, borrar o editar en el detalle) se guarda.
-    var tasks: [Task] = [ /* las tres de ejemplo */ ] {
+    var tasks: [Task] = [
+        Task(title: "Preparar clase", dueDate: Date(timeIntervalSince1970: 1_794_700_800), priority: .high),
+        Task(title: "Revisar prácticas", priority: .medium),
+        Task(title: "Publicar materiales")
+    ] {
         didSet { save() } // <1>
     }
 
@@ -226,8 +233,32 @@ final class TaskListViewModel {
         }
     }
 
-    // toggleCompletion, addTask, removeTask, task(id:) y updateTask(_:): igual que en la sesión 5
+    func toggleCompletion(id: UUID) {
+        guard let index = tasks.firstIndex(where: { $0.id == id }) else { return }
+        tasks[index].isCompleted.toggle()
+    }
 
+    func addTask() {
+        tasks.append(Task(title: "Tarea de ejemplo"))
+    }
+
+    func removeTask(id: UUID) {
+        tasks.removeAll { $0.id == id }
+    }
+
+    /// La tarea con ese id, si sigue en la lista.
+    func task(id: UUID) -> Task? {
+        tasks.first { $0.id == id }
+    }
+
+    /// Sustituye la tarea que tiene el mismo id (la usa el detalle al editar).
+    func updateTask(_ task: Task) { // <6>
+        guard let index = tasks.firstIndex(where: { $0.id == task.id }) else { return }
+        tasks[index] = task
+    }
+
+    /// Guarda la lista completa. `_Concurrency.Task` es la tarea asíncrona de Swift:
+    /// el nombre completo evita confundirla con nuestro modelo `Task`.
     private func save() {
         let tasks = tasks
         _Concurrency.Task {
@@ -245,6 +276,7 @@ final class TaskListViewModel {
 <3> *Inyección de dependencias*: quien crea el ViewModel puede pasarle otro almacenamiento (el Mock en los tests).
 <4> La carga empieza al crear el ViewModel. `_Concurrency.Task` es la tarea asíncrona de Swift: el nombre completo evita confundirla con nuestro modelo `Task`.
 <5> La primera vez no hay fichero: no es un error grave, se quedan las tareas de ejemplo.
+<6> Los métodos que cambian la lista no llaman a `save()`: al modificar `tasks`, el `didSet` guarda solo.
 
 === Paso 4: la configuración se guarda en UserDefaults
 
@@ -292,6 +324,8 @@ La app crea la configuración y la barra lateral, y pone la configuración en el
 
 [source,swift]
 ----
+import SwiftUI
+
 @main
 struct TaskApp: App {
     /// Una sola configuración para toda la app: la comparten Tareas y Ajustes.
@@ -345,19 +379,67 @@ La lista deja de crear su propio `AppConfig`, lo pide al entorno y conserva solo
 
 [source,swift]
 ----
+import SwiftUI
+
 struct TaskListView: View {
     @State private var viewModel = TaskListViewModel()
     /// La configuración la crea la app y llega por el entorno: es la misma que edita Ajustes.
     @Environment(AppConfig.self) private var config // <1>
-    // body: igual que en la sesión 5, con solo «Añadir tarea» en .toolbar
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(viewModel.tasks) { task in
+                    taskRow(task: task)
+                }
+            }
+            .toolbar { // <2>
+                Button("Añadir tarea") {
+                    viewModel.addTask()
+                }
+            }
+            .navigationTitle("Tareas")
+        }
+    }
+
+    /// Una fila: enlace al detalle de la tarea, con menú contextual para borrarla.
+    private func taskRow(task: Task) -> some View {
+        NavigationLink(destination: TaskDetailView(task: binding(for: task))) {
+            TaskRowView(
+                task: task,
+                showDueDates: config.showDueDates, // <3>
+                showPriorities: config.showPriorities,
+                toggleCompletion: { viewModel.toggleCompletion(id: task.id) }
+            )
+            .contextMenu {
+                Button("Eliminar tarea") {
+                    viewModel.removeTask(id: task.id)
+                }
+            }
+        }
+    }
+
+    /// Un enlace (Binding) para que el detalle edite la tarea. No toca los datos:
+    /// leer y escribir se traducen a métodos del ViewModel.
+    private func binding(for task: Task) -> Binding<Task> {
+        Binding(
+            get: { viewModel.task(id: task.id) ?? task },
+            set: { viewModel.updateTask($0) }
+        )
+    }
 }
 ----
 <1> `@Environment(Tipo.self)` busca en el entorno un objeto de ese tipo. Si nadie lo hubiera puesto, la app se pararía con un error claro.
+<2> En la barra solo queda «Añadir tarea»: los interruptores de los flags pasan a Ajustes.
+<3> La fila sigue recibiendo los flags, ahora leídos del `AppConfig` compartido.
 
 La pantalla de Ajustes edita esa misma configuración:
 
 [source,swift]
 ----
+import SwiftUI
+
+/// Pantalla de Ajustes: activa o desactiva las características en ejecución.
 struct SettingsView: View {
     @Environment(AppConfig.self) private var config
 
@@ -383,7 +465,10 @@ struct SettingsView: View {
 
 [source,swift]
 ----
-// Application/Theme.swift: colores y estilos en un solo sitio.
+import SwiftUI
+
+// El tema de la app: colores y estilos en un solo sitio, añadidos con extensiones.
+// Para cambiar el aspecto se toca este fichero, no las vistas.
 
 extension Color { // <1>
     /// Color principal de TaskApp.
@@ -428,17 +513,43 @@ En la fila, los modificadores repetidos se sustituyen por el tema:
 
 [source,swift]
 ----
-Image(systemName: task.isCompleted ? "checkmark.circle.fill" : "circle")
-    .foregroundColor(.taskAccent)
-...
-Text("Vence: \(dueDate.formatted(date: .abbreviated, time: .shortened))")
-    .taskCaption()
+import SwiftUI
+
+/// Fila de una tarea. No conoce el ViewModel: recibe los flags y la acción.
+struct TaskRowView: View {
+    let task: Task
+    let showDueDates: Bool
+    let showPriorities: Bool
+    let toggleCompletion: () -> Void
+
+    var body: some View {
+        HStack {
+            Button(action: toggleCompletion) {
+                Image(systemName: task.isCompleted ? "checkmark.circle.fill" : "circle")
+                    .foregroundColor(.taskAccent) // <1>
+            }
+            .buttonStyle(.plain)
+            VStack(alignment: .leading) {
+                Text(task.title)
+                    .strikethrough(task.isCompleted)
+                if showDueDates, let dueDate = task.dueDate {
+                    Text("Vence: \(dueDate.formatted(date: .abbreviated, time: .shortened))")
+                        .taskCaption() // <2>
+                }
 #if Prioridades
-Text("Prioridad: \(priority.rawValue)")
-    .taskCaption(color: priority.color) // <1>
+                if showPriorities, let priority = task.priority {
+                    Text("Prioridad: \(priority.rawValue)")
+                        .taskCaption(color: priority.color) // <3>
+                }
 #endif
+            }
+        }
+    }
+}
 ----
-<1> El color va *dentro* del estilo. Si se añade `.foregroundColor` después de `.taskCaption()`, en Apple gana el color de dentro (el más cercano al texto) y la prioridad saldría gris.
+<1> El color principal del tema, en lugar de un color escrito a mano.
+<2> El estilo de texto secundario, en una sola llamada.
+<3> El color va *dentro* del estilo. Si se añade `.foregroundColor` después de `.taskCaption()`, en Apple gana el color de dentro (el más cercano al texto) y la prioridad saldría gris.
 
 === Paso 7: probarlo
 

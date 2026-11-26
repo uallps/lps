@@ -189,7 +189,7 @@ note on link: La refrigeración líquida no es compatible con la opción macOS
 
 == Demostración: Diagrama de "TaskApp Pro" 👨‍🏫
 
-Vamos a aplicar esta teoría a nuestro proyecto de ejemplo, "TaskApp Pro". Basándonos en las características que definimos en la Sesión 1, construiremos su Diagrama de Características.
+Vamos a aplicar esta teoría a nuestro proyecto de ejemplo, "TaskApp Pro". Basándonos en las características que definimos en la Sesión 2, construiremos su Diagrama de Características.
 
 NOTE: *TaskApp Pro es el ejemplo del profesor.* Los equipos no tienen que convertir TaskApp en su aplicación: deben utilizar los mismos pasos de modelado para BookApp y respetar el alcance común acordado. El XOR entre JSON y Core Data que se muestra en TaskApp es un ejemplo docente; la decisión de persistencia de BookApp todavía está pendiente.
 
@@ -1001,6 +1001,7 @@ Hasta iOS 16 / macOS 13 el ViewModel se escribía con `ObservableObject` y `@Pub
 [source,swift]
 ----
 import Combine
+import SwiftUI
 
 final class TaskListViewModel: ObservableObject {
     @Published var tasks: [Task] = []
@@ -1008,7 +1009,12 @@ final class TaskListViewModel: ObservableObject {
 
 struct TaskListView: View {
     @StateObject var viewModel = TaskListViewModel()
-    // ...
+
+    var body: some View {
+        List(viewModel.tasks) { task in
+            Text(task.title)
+        }
+    }
 }
 ----
 
@@ -1017,6 +1023,7 @@ struct TaskListView: View {
 [source,swift]
 ----
 import Observation
+import SwiftUI
 
 @Observable
 final class TaskListViewModel {
@@ -1025,7 +1032,12 @@ final class TaskListViewModel {
 
 struct TaskListView: View {
     @State private var viewModel = TaskListViewModel()
-    // ...
+
+    var body: some View {
+        List(viewModel.tasks) { task in
+            Text(task.title)
+        }
+    }
 }
 ----
 
