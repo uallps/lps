@@ -192,4 +192,7 @@ En cada sesión el profesor hace la demostración con *TaskApp Pro* y los grupos
 
 | xref:session-9.adoc[9]
 | Productos como selección de plugins y pipeline de GitHub Actions.
+
+| xref:session-10.adoc[10]
+| Pruebas con Swift Testing, vistas previas y pull requests a `main` protegido.
 |===

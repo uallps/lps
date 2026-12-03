@@ -1,0 +1,1833 @@
+= Sesión 10: Pruebas y vistas previas
+:lang: es
+:toc-title: Índice
+:figure-caption: Figura
+:table-caption: Tabla
+:example-caption: Ejemplo
+:toc: left
+:toclevels: 3
+:source-highlighter: highlight.js
+:icons: font
+
+En la sesión 9 el pipeline compiló los nueve productos (tres productos en tres sistemas) y sacó una captura de cada uno. Pero que un producto compile y arranque no quiere decir que funcione: si al borrar una tarea el plugin de fechas deja su fecha huérfana, ninguna captura lo enseña. En esta sesión escribimos *pruebas automáticas* con Swift Testing, las ejecutamos con cada producto en los tres sistemas y hacemos que un *pull request* no pueda entrar en `main` si alguna falla. También vemos las *vistas previas* (`#Preview`): dibujan una vista en Xcode con datos de prueba, sin tener que ejecutar la app y navegar hasta ella.
+
+[NOTE]
+====
+*Código de ejemplo:* https://github.com/uallps/TaskApp-2026[uallps/TaskApp-2026]. La etiqueta `sesion-10` contiene el estado del proyecto al terminar esta sesión: `git clone https://github.com/uallps/TaskApp-2026.git` y `git checkout sesion-10`.
+====
+
+====
+.Objetivos de aprendizaje
+* Explicar qué es una prueba automática y qué tipos hay: unitaria, de integración y de interfaz.
+* Escribir pruebas con Swift Testing: `@Test`, `#expect`, `@Suite`, pruebas con argumentos y rasgos como `.serialized`.
+* Usar *dobles de prueba* (espías) y *inyección de dependencias* para probar el ViewModel sin disco ni interfaz.
+* Probar cada producto de la línea con sus características, en Xcode y con `swift test --traits`.
+* Escribir vistas previas con `#Preview` y datos de prueba.
+* Ejecutar las pruebas en el pipeline y proteger `main` con pull requests.
+====
+
+== Teoría
+
+=== Por qué probar una línea de productos
+
+Una prueba automática es un trozo de código que usa nuestro código y comprueba que hace lo que esperamos. Se ejecuta en segundos, siempre igual, y no se cansa.
+
+En una app normal, un cambio puede romper la app. En una línea de productos, un cambio puede romper *cualquiera de los productos*, también los que no estamos mirando. TaskApp ya tiene tres productos en tres sistemas: nueve combinaciones. Nadie las prueba a mano después de cada cambio. Las pruebas automáticas sí: el pipeline las ejecuta en las nueve.
+
+Hay tres preguntas distintas, y cada una tiene su tipo de prueba:
+
+[cols="1,2,2",options="header"]
+|===
+| Tipo | Qué comprueba | En TaskApp
+
+| *Unitaria*
+| Una pieza sola (un tipo, una función), sin disco, red ni interfaz.
+| `Task` se guarda en JSON y se lee igual; el ViewModel añade la tarea al final.
+
+| *De integración*
+| Varias piezas de verdad trabajando juntas.
+| Al borrar una tarea en el ViewModel, el registro avisa al plugin y el plugin borra su fecha.
+
+| *De interfaz*
+| La app entera, pulsando como lo haría una persona.
+| Los scripts de la CI que arrancan la app y pulsan «Añadir tarea» (sesiones 3 a 9).
+|===
+
+Las unitarias son las más rápidas y las que señalan el fallo con más precisión, así que son las que más se escriben. Las de interfaz son lentas y frágiles, así que se escriben pocas. Hoy escribimos unitarias y de integración.
+
+=== Swift Testing en cinco piezas
+
+Swift Testing es el sistema de pruebas de Swift. Viene con Swift 6, funciona igual en macOS, Linux y Windows, y Xcode lo muestra en su navegador de pruebas. (El sistema anterior, XCTest, sigue existiendo; en proyectos nuevos se usa Swift Testing.)
+
+[source,swift]
+----
+import Testing             // <1>
+@testable import TaskApp   // <2>
+
+@Suite("Modelo: Task")     // <3>
+struct TaskTests {
+    @Test("Una tarea nueva está pendiente")   // <4>
+    func newTaskIsPending() {
+        let task = Task(title: "Preparar clase")
+        #expect(task.isCompleted == false)    // <5>
+    }
+}
+----
+<1> La biblioteca de pruebas.
+<2> Importa nuestro código. `@testable` deja usar también lo que no es `public` (casi todo lo nuestro es `internal`).
+<3> Una *suite* agrupa pruebas. El texto es el nombre que se ve en Xcode y en la terminal.
+<4> Cada función marcada con `@Test` es una prueba. El texto explica qué se comprueba, en español y para personas.
+<5> `#expect` comprueba una condición. Si es falsa, la prueba falla y el mensaje dice qué valía cada parte.
+
+Además de estas cinco piezas usaremos:
+
+* `@Test(arguments: …)`: la misma prueba con varios datos. Cada dato sale como un caso aparte.
+* `#expect(throws: …)`: comprueba que un código lanza un error.
+* Rasgos (*traits*) como `.serialized`: las pruebas de esa suite se ejecutan de una en una y no a la vez.
+* `init` y `deinit` de la suite: Swift Testing crea una instancia nueva *para cada prueba*. `init` prepara y `deinit` limpia.
+
+=== Preparar, actuar, comprobar
+
+Casi todas las pruebas tienen tres partes, separadas por una línea en blanco:
+
+[source,swift]
+----
+@Test("Añadir pone una tarea nueva al final")
+func addAppendsTask() async {
+    let viewModel = await makeViewModel(storage: SpyStorageProvider(), registry: PluginRegistry())  // <1>
+
+    viewModel.addTask()                                         // <2>
+
+    #expect(viewModel.tasks.last?.title == "Tarea de ejemplo")  // <3>
+}
+----
+<1> *Preparar*: crear lo que hace falta.
+<2> *Actuar*: hacer *una* cosa, la que se prueba.
+<3> *Comprobar*: mirar el resultado.
+
+Si una prueba necesita varios «actuar», seguramente son varias pruebas.
+
+=== Dobles de prueba
+
+El ViewModel guarda en disco. Si la prueba usa el disco de verdad, escribe en los datos de la persona que la ejecuta, depende de lo que ya hubiera guardado y no puede preguntar «¿qué te han mandado guardar?». Por eso se le pasa un *doble*: un objeto que ocupa el lugar de la dependencia de verdad.
+
+[cols="1,3",options="header"]
+|===
+| Doble | Qué hace
+
+| *Falso* (_fake_)
+| Funciona de verdad, pero de forma sencilla. `MockStorageProvider` guarda las tareas en memoria; lo usan las vistas previas.
+
+| *Espía* (_spy_)
+| Además apunta lo que le piden, para que la prueba lo revise. `SpyStorageProvider` guarda cada lista que le mandan guardar y puede fallar a propósito.
+|===
+
+En el día a día a todos se les llama _mocks_. Lo importante es la idea: el código que se prueba no sabe que habla con un doble, porque solo conoce el protocolo `StorageProvider`. Esto es lo que preparamos en la sesión 6.
+
+=== Código que se deja probar
+
+Para poder pasar un doble, el código tiene que *recibir* sus dependencias en lugar de crearlas o buscarlas él. Es la *inyección de dependencias*. En TaskApp hay que retocar cuatro cosas:
+
+[cols="1,2,2",options="header"]
+|===
+| Problema | Por qué molesta al probar | Arreglo
+
+| El ViewModel avisa a `PluginRegistry.shared`
+| Todas las pruebas compartirían el mismo registro, con los plugins de las demás.
+| El ViewModel recibe el registro; la app le pasa `.shared` y cada prueba, uno nuevo.
+
+| El guardado es asíncrono (`Task { … }`)
+| La prueba comprobaría antes de que termine de guardar.
+| El ViewModel guarda el último guardado en `lastSave`, y la prueba espera con `await viewModel.lastSave?.value`.
+
+| `JSONStorageProvider` escribe en Documentos
+| La prueba borraría o cambiaría las tareas de verdad.
+| Recibe la carpeta; la prueba le pasa una carpeta temporal.
+
+| `Task` no se puede comparar con `==`
+| `#expect(viewModel.tasks == guardadas)` no compila.
+| `Task` es `Equatable`.
+|===
+
+Ninguno de estos cambios añade nada a la app. Solo la hacen más fácil de probar, y en general también más fácil de cambiar.
+
+=== Las pruebas también forman parte de la línea
+
+Las pruebas usan las mismas condiciones de compilación que el código. Una prueba de la característica *Prioridades* va dentro de `#if Prioridades`: existe en los productos con prioridades y desaparece en el producto base. Por eso hay que ejecutar las pruebas *una vez por producto*:
+
+[cols="1,2",options="header"]
+|===
+| Dónde | Cómo se prueba un producto
+
+| Xcode
+| `Cmd+U` prueba el producto base. Para otro producto, las mismas condiciones que su target: `xcodebuild test … SWIFT_ACTIVE_COMPILATION_CONDITIONS="DEBUG Premium Prioridades FechasVencimiento"`.
+
+| Linux y Windows
+| `swift test --traits Premium`, igual que `swift build --traits Premium`.
+
+| Pipeline
+| Un paso «Pruebas» en cada job de la matriz: los tres productos en los tres sistemas.
+|===
+
+=== Vistas previas
+
+==== Qué es una vista previa
+
+Una *vista previa* es código, en el mismo fichero que la vista, que le dice a Xcode cómo dibujar esa vista con unos datos concretos:
+
+[source,swift]
+----
+#Preview("Completada") {            // <1>
+    TaskRowView(
+        task: Task(title: "Corregir prácticas", isCompleted: true),   // <2>
+        showPriorities: true,
+        toggleCompletion: {}        // <3>
+    )
+}
+----
+<1> `#Preview` es una macro. El nombre es opcional; con varias vistas previas en un fichero, Xcode muestra una pestaña por nombre.
+<2> Los datos se escriben aquí: no hace falta ejecutar la app, crear la tarea y marcarla.
+<3> Las acciones no hacen falta para dibujar: se pasa una función vacía.
+
+Xcode las dibuja en el *lienzo* (_Canvas_, `⌥⌘↩` o *Editor › Canvas*), debajo o al lado del código, y las vuelve a dibujar cada vez que se cambia el código:
+
+.`TaskRowView.swift` en Xcode 27: arriba el código; abajo una pestaña por cada `#Preview` y el lienzo
+image::s10-xcode-lienzo.png[Xcode 27 con TaskRowView.swift: el código arriba, las pestañas Pendiente y Completada, y el lienzo con la fila completada dibujada,width=70%]
+
+Abajo a la izquierda del lienzo están sus tres modos:
+
+* *En vivo* (_Live_): la vista funciona; los botones y los interruptores responden.
+* *Seleccionar* (_Selectable_): un clic en un elemento del lienzo lleva a la línea de código que lo dibuja.
+* *Variantes* (_Variants_): la misma vista previa varias veces a la vez, por ejemplo en modo claro y oscuro, o con varios tamaños de texto.
+
+==== Qué ejecuta Xcode para dibujarla
+
+Una vista previa no es una maqueta: es el código de verdad de la vista.
+
+. Xcode compila el fichero y lo que necesita, como en una compilación de depuración.
+. Arranca un proceso aparte y ejecuta *solo* el cuerpo del `#Preview`. La app no arranca: no hay `App.main` ni ventana principal.
+. Al editar, vuelve a compilar lo que ha cambiado y dibuja de nuevo en uno o dos segundos.
+
+[cols="1,1",options="header"]
+|===
+| Se ejecuta | No se ejecuta
+
+| La vista y todo lo que llama: el ViewModel, el almacenamiento…
+| `App.main` y la ventana de la app
+
+| Si el ViewModel lee `tasks.json`, la vista previa también lo lee
+| Lo que la app hace al arrancar, como registrar los plugins
+|===
+
+Por eso una vista previa necesita sus propios datos, igual que una prueba: un *doble* (`MockStorageProvider`) en lugar del disco.
+
+==== Vistas previas en una línea de productos
+
+`TaskRowView.swift` pertenece a los tres targets (en el inspector de Xcode, *Target Membership*). El lienzo lo compila con el *esquema activo*, el que se elige arriba junto al botón de ejecutar. Es la misma vista previa, «Pendiente», con la misma tarea de prioridad alta:
+
+[cols="1,1",frame=none,grid=none]
+|===
+a| .Esquema `TaskApp` (producto base)
+image::s10-esquema-base.png[Selector de esquema de Xcode con TaskApp,width=70%]
+image::s10-preview-fila-pendiente.png[La vista previa Pendiente en el producto base: la tarea sin prioridad]
+a| .Esquema `TaskApp Premium`
+image::s10-esquema-premium.png[Selector de esquema de Xcode con TaskApp Premium,width=70%]
+image::s10-preview-fila-premium.png[La misma vista previa en Premium: la tarea con Prioridad: Alta]
+|===
+
+* *Variabilidad al compilar* (`#if`): lo que va dentro de `#if Prioridades` solo aparece con el esquema de un producto que tiene la característica. Para revisar cada producto, se cambia el esquema y el lienzo se vuelve a dibujar.
+* *Variabilidad al ejecutar* (plugins): los plugins los registra la app al arrancar, y en una vista previa la app no arranca. Por eso la fecha de vencimiento no sale en la fila ni con el esquema Premium. Para verla, la vista previa tendría que registrar el plugin.
+
+==== Las vistas previas en un proyecto real
+
+En un equipo, las vistas previas se cuidan como el resto del código:
+
+[cols="1,3",options="header"]
+|===
+| Práctica | Qué se hace
+
+| *Una vista previa por estado*
+| Vacía, con datos, completada, con un error, con un título muy largo: cada cosa que pueda ver el usuario.
+
+| *Datos de ejemplo en un solo sitio*
+| `MockStorageProvider.exampleTasks`: todas las vistas previas usan los mismos, y nunca los datos de verdad.
+
+| *Sin efectos de verdad*
+| Las dependencias se inyectan: una vista previa no escribe en disco, ni llama a la red, ni manda analíticas. Como último recurso, el código puede saber si está en una vista previa con `ProcessInfo.processInfo.environment["XCODE_RUNNING_FOR_PREVIEWS"] == "1"`.
+
+| *Estado que se puede tocar*
+| Con `@Previewable @State` (desde Xcode 16) la vista previa guarda un estado, y en modo en vivo los cambios se ven. Ver el código debajo.
+
+| *Lo caro, una sola vez*
+| Un `PreviewModifier` (desde macOS 15) prepara un contexto que comparten todas las vistas previas, por ejemplo una base de datos en memoria.
+
+| *Fuera de la app publicada*
+| Las imágenes y los datos que solo usan las vistas previas van en las carpetas de *Development Assets* (un ajuste del target): no entran en la app que se distribuye.
+
+| *Se compilan siempre*
+| Una vista previa rota rompe la compilación, así que la CI la comprueba en cada job.
+
+| *De vista previa a prueba*
+| Las pruebas de instantáneas (_snapshot tests_, por ejemplo con la biblioteca `swift-snapshot-testing`) dibujan la vista, la comparan con una imagen de referencia y fallan si cambia.
+|===
+
+Con `@Previewable`, el detalle de una tarea se podría editar en la vista previa:
+
+[source,swift]
+----
+#Preview {
+    @Previewable @State var task = Task(title: "Corregir prácticas")   // <1>
+    TaskDetailView(task: $task)                                         // <2>
+}
+----
+<1> Un estado propio de la vista previa.
+<2> Un `Binding` de verdad: en modo en vivo, el interruptor de completada cambia.
+
+En TaskApp usamos `.constant(…)` (paso 10), porque el mismo fichero se compila en Linux y Windows y SwiftOpenUI no tiene `@Previewable`.
+
+Una vista previa *no es una prueba*: no comprueba nada, lo comprueba quien la mira. Una prueba de instantánea, en cambio, la compara una máquina en cada cambio.
+
+[NOTE]
+====
+*En Linux y Windows* no hay lienzo. SwiftOpenUI tiene su propia macro `#Preview`: comprueba que el código de la vista previa compila y no genera nada. Así el mismo fichero sirve en los tres sistemas, y los nueve jobs del pipeline comprueban que todas las vistas previas compilan.
+====
+
+==== Cuando una vista previa falla: un caso real
+
+Al preparar esta sesión, la vista previa de `TaskListView` se cerraba en Xcode 27, y la app funcionaba bien. Así se resolvió:
+
+. *Volver a dibujar.* El botón de recargar del lienzo. Un fallo antiguo se queda en pantalla hasta que la vista previa se vuelve a dibujar.
+. *Leer el diagnóstico.* El botón del estetoscopio reúne el informe del fallo. Decía que el fallo estaba dentro de SwiftUI (`TableViewListCore_Mac2.swift`), no en TaskApp.
+. *Reducir el caso.* Copiar la vista a un fichero aparte e ir quitando piezas, una cada vez, hasta que deje de fallar:
++
+[cols="3,1",options="header"]
+|===
+| Prueba | Resultado
+| Cada fila, devuelta por una función `-> some View` | se cierra
+| La misma función, con `@ViewBuilder` | se cierra
+| La misma vista previa, en otro fichero | funciona
+| La fila escrita dentro del `ForEach` | funciona
+|===
+. *Rodear, comentar y avisar.* Escribir el código de la forma que funciona, con un comentario que diga por qué, y enviar el caso mínimo a Apple con Feedback Assistant.
+
+El cambio en `TaskListView` fue este. Antes (sesión 9), la fila salía de una función auxiliar:
+
+[source,swift]
+----
+ForEach(viewModel.tasks) { task in
+    taskRow(task: task)                         // <1>
+}
+
+/// Una fila: enlace al detalle de la tarea, con menú contextual para borrarla.
+private func taskRow(task: Task) -> some View {
+    NavigationLink(destination: TaskDetailView(task: binding(for: task))) {
+        TaskRowView(
+            task: task,
+            showPriorities: config.showPriorities,
+            toggleCompletion: { viewModel.toggleCompletion(id: task.id) }
+        )
+        .contextMenu {
+            Button("Eliminar tarea") {
+                viewModel.removeTask(id: task.id)
+            }
+        }
+    }
+}
+----
+<1> Cada fila la construye `taskRow`, una función que devuelve `some View`.
+
+Ahora (sesión 10), el mismo código va dentro del `ForEach`:
+
+[source,swift]
+----
+// Cada fila: enlace al detalle de la tarea, con menú contextual para borrarla.
+// Va escrita aquí dentro y no en una función aparte `-> some View`: con la
+// función, la vista previa de este fichero se cerraba en Xcode 27.          // <1>
+ForEach(viewModel.tasks) { task in
+    NavigationLink(destination: TaskDetailView(task: binding(for: task))) {  // <2>
+        TaskRowView(
+            task: task,
+            showPriorities: config.showPriorities,
+            toggleCompletion: { viewModel.toggleCompletion(id: task.id) }
+        )
+        .contextMenu {
+            Button("Eliminar tarea") {
+                viewModel.removeTask(id: task.id)
+            }
+        }
+    }
+}
+----
+<1> El comentario explica por qué el código está así, para que nadie lo vuelva a sacar a una función.
+<2> Las mismas líneas que tenía `taskRow`. La app hace exactamente lo mismo.
+
+Si la app funciona y la vista previa no, el fallo puede estar en Xcode y no en vuestro código.
+
+== Demostración: pruebas y vistas previas en TaskApp
+
+Partimos de la sesión 9. Cada paso termina ejecutando las pruebas; al final, todo pasa por un pull request.
+
+=== Paso 1: el target de pruebas
+
+*En Xcode:*
+
+. *File › New › Target…*, pestaña *macOS*, plantilla *Unit Testing Bundle*.
+. Nombre `TaskAppTests`, *Testing System* `Swift Testing`, *Target to be Tested* `TaskApp`.
+. Xcode crea la carpeta `TaskAppTests/` y el target, y lo añade al scheme `TaskApp`. Borrad el fichero de ejemplo que crea.
+. En *Build Settings* del target nuevo, `Default Actor Isolation` = `MainActor` y `Swift Language Version` = `Swift 5`, como la app. Así las pruebas pueden usar el ViewModel directamente.
+
+`Cmd+U` ejecuta las pruebas. El navegador de pruebas (el rombo de la barra izquierda, `⌘6`) las lista por suites y deja ejecutar una sola.
+
+*En `Package.swift`*, para Linux y Windows, un `testTarget` con los mismos ajustes que la app:
+
+[source,swift]
+.Package.swift
+----
+// swift-tools-version: 6.2
+// Paquete para Linux y Windows. Compila la MISMA carpeta TaskApp/ que usa Xcode
+// (en Mac se abre TaskApp.xcodeproj y se usa el SwiftUI de Apple).
+import PackageDescription
+
+#if os(Linux)
+let backend: Target.Dependency = .product(name: "BackendGTK4", package: "SwiftOpenUI")
+#elseif os(Windows)
+let backend: Target.Dependency = .product(name: "BackendWin32", package: "SwiftOpenUI")
+#else
+let backend: Target.Dependency? = nil
+#endif
+
+/// Los ajustes de Swift de la app y de sus pruebas.
+let swiftSettings: [SwiftSetting] = [ // <1>
+    .swiftLanguageMode(.v5),
+    .defaultIsolation(MainActor.self),
+    .enableUpcomingFeature("NonisolatedNonsendingByDefault"),
+    .enableUpcomingFeature("InferIsolatedConformances"),
+    .enableUpcomingFeature("MemberImportVisibility"),
+]
+
+let package = Package(
+    name: "TaskApp",
+    // Características y productos de la línea: cada trait activo es una variable de
+    // compilación (#if Prioridades). En Xcode, el mismo papel lo cumple un target por producto.
+    traits: [
+        .trait(name: "Prioridades", description: "Característica opcional: prioridad de la tarea"),
+        .trait(name: "FechasVencimiento", description: "Característica opcional: plugin de fechas de vencimiento"),
+        // Un producto es una selección de características.
+        .trait(name: "Premium", description: "Producto Premium: prioridades y fechas de vencimiento",
+               enabledTraits: ["Prioridades", "FechasVencimiento"]),
+    ],
+    dependencies: [
+        .package(url: "https://github.com/uallps/SwiftOpenUI.git", branch: "uallps"),
+    ],
+    targets: [
+        // Sustituye al SwiftUI de Apple: `import SwiftUI` trae SwiftOpenUI y su backend.
+        .target(
+            name: "SwiftUI",
+            dependencies: [.product(name: "SwiftOpenUI", package: "SwiftOpenUI")] + [backend].compactMap { $0 },
+            path: "Compat/SwiftUI"
+        ),
+        // Mismos ajustes de Swift que el proyecto de Xcode.
+        .executableTarget(
+            name: "TaskApp",
+            dependencies: ["SwiftUI"],
+            path: "TaskApp",
+            exclude: ["Assets.xcassets"],
+            swiftSettings: swiftSettings // <2>
+        ),
+        // Las pruebas: `swift test` (o `swift test --traits Premium` para un producto).
+        .testTarget(
+            name: "TaskAppTests",
+            dependencies: ["TaskApp", "SwiftUI"], // <3>
+            path: "TaskAppTests", // <4>
+            swiftSettings: swiftSettings // <5>
+        ),
+    ]
+)
+----
+<1> Los ajustes de Swift pasan a una constante: la app y las pruebas tienen que usar los mismos.
+<2> La app los usa…
+<3> El target de pruebas depende de la app (para `@testable import TaskApp`) y del módulo `SwiftUI` de Linux y Windows (lo usan las pruebas de los colores de las prioridades).
+<4> La misma carpeta que usa Xcode.
+<5> …y las pruebas también.
+
+`swift test` compila y ejecuta las pruebas; `swift test --traits Premium`, las del producto Premium.
+
+=== Paso 2: las primeras pruebas, el modelo
+
+El modelo es lo más fácil de probar: no depende de nada. Antes, `Task` tiene que poder compararse con `==`:
+
+[source,swift]
+.TaskApp/Core/Models/Task.swift
+----
+import Foundation
+
+/// Codable: la tarea se puede guardar y leer en JSON.
+/// Equatable: dos tareas se pueden comparar con `==` (lo usan las pruebas). // <1>
+/// La fecha de vencimiento ya no está aquí: es un dato del plugin DueDate.
+struct Task: Identifiable, Codable, Equatable { // <2>
+    var id = UUID()
+    var title: String
+    var isCompleted: Bool = false
+    var priority: Priority?
+}
+----
+<1> `Equatable` permite `==`. Swift genera la comparación solo: dos tareas son iguales si todas sus propiedades lo son.
+<2> Una palabra más en la declaración.
+
+Las pruebas del modelo:
+
+[source,swift]
+.TaskAppTests/TaskTests.swift
+----
+import Foundation
+import Testing
+@testable import TaskApp
+
+/// Pruebas del modelo: lo más sencillo de probar, porque no depende de nada.
+@Suite("Modelo: Task y Priority") // <1>
+struct TaskTests {
+
+    @Test("Una tarea nueva está pendiente y sin prioridad")
+    func newTaskDefaults() {
+        let task = Task(title: "Preparar clase")
+
+        #expect(task.title == "Preparar clase")
+        #expect(task.isCompleted == false) // <2>
+        #expect(task.priority == nil)
+    }
+
+    @Test("Cada tarea nueva tiene un id distinto")
+    func newTasksHaveDifferentIDs() {
+        let first = Task(title: "Igual")
+        let second = Task(title: "Igual")
+
+        #expect(first.id != second.id) // <3>
+    }
+
+    @Test("Una tarea se guarda en JSON y se lee igual")
+    func taskSurvivesJSON() throws { // <4>
+        let original = Task(title: "Corregir prácticas", isCompleted: true, priority: .high)
+
+        let data = try JSONEncoder().encode(original) // <5>
+        let decoded = try JSONDecoder().decode(Task.self, from: data)
+
+        #expect(decoded == original)
+    }
+
+    @Test("Una tarea sin prioridad también se guarda y se lee")
+    func taskWithoutPrioritySurvivesJSON() throws {
+        let original = Task(title: "Sin prioridad")
+
+        let data = try JSONEncoder().encode(original)
+        let decoded = try JSONDecoder().decode(Task.self, from: data)
+
+        #expect(decoded.priority == nil)
+        #expect(decoded == original)
+    }
+
+    // Prueba con argumentos: se ejecuta una vez por cada pareja y cada una sale aparte.
+    @Test("El texto de cada prioridad", arguments: zip( // <6>
+        [Priority.low, .medium, .high],
+        ["Baja", "Media", "Alta"]
+    ))
+    func priorityText(priority: Priority, text: String) { // <7>
+        #expect(priority.rawValue == text)
+    }
+}
+----
+<1> Una suite para el modelo. Con el nombre en español, Xcode y la terminal se leen solos.
+<2> Si la condición es falsa, el mensaje muestra el valor de `task.isCompleted`.
+<3> Dos tareas con el mismo título siguen siendo distintas: el `id` las diferencia. Es lo que usa la lista para saber qué fila es cuál.
+<4> `throws`: si `encode` o `decode` lanzan un error, la prueba falla y muestra el error. No hace falta `do`/`catch`.
+<5> Codificar y decodificar es lo que hace `JSONStorageProvider`: si esto falla, se pierden datos.
+<6> Prueba con argumentos: `zip` une las dos listas en parejas (`.low` con `"Baja"`…). Swift Testing ejecuta la prueba una vez por pareja.
+<7> Los parámetros reciben cada pareja. Si falla una, se ve cuál.
+
+=== Paso 3: preparar el código para poder probarlo
+
+Los cuatro arreglos de la teoría. Primero, el registro de plugins deja crear registros nuevos:
+
+[source,swift]
+.TaskApp/Infrastructure/Plugins/PluginRegistry.swift
+----
+import SwiftUI
+
+/// Registro de plugins. El núcleo habla con el registro, nunca con un plugin concreto.
+final class PluginRegistry {
+    /// El registro que usa la app (patrón Singleton).
+    static let shared = PluginRegistry() // <1>
+
+    /// Los plugins registrados, en el orden en que se registraron.
+    private(set) var plugins: [FeaturePlugin] = []
+
+    /// No es privado: cada prueba crea su propio registro vacío y no comparte
+    /// los plugins con las demás pruebas ni con la app.
+    init() {} // <2>
+
+    /// Añade un plugin. Registrar dos veces el mismo no hace nada.
+    func register(_ plugin: FeaturePlugin) {
+        guard !plugins.contains(where: { $0 === plugin }) else { return }
+        plugins.append(plugin)
+        print("Plugin registrado: \(plugin.name)")
+    }
+
+    /// Los plugins que quieren saber cuándo se borra una tarea.
+    private var dataPlugins: [DataPlugin] {
+        plugins.compactMap { $0 as? DataPlugin }
+    }
+
+    /// Avisa a los plugins de datos de que una tarea se va a borrar.
+    func notifyTaskWillBeDeleted(_ task: Task) {
+        for plugin in dataPlugins {
+            plugin.willDeleteTask(task)
+        }
+    }
+
+    /// Avisa a los plugins de datos de que una tarea se ha borrado.
+    func notifyTaskDidDelete(id: UUID) {
+        for plugin in dataPlugins {
+            plugin.didDeleteTask(id: id)
+        }
+    }
+
+    // MARK: - Vistas de los plugins
+
+    /// Los plugins que aportan vistas.
+    private var viewPlugins: [any ViewPlugin] {
+        plugins.compactMap { $0 as? any ViewPlugin }
+    }
+
+    /// Lo que añaden a la fila de una tarea los plugins activos, en orden de registro.
+    func taskRowViews(for task: Task) -> [PluginView] {
+        viewPlugins.filter(\.isEnabled).map { plugin in
+            PluginView(id: plugin.name, view: AnyView(plugin.taskRowView(for: task)))
+        }
+    }
+
+    /// Lo que añaden al detalle de una tarea los plugins activos.
+    func taskDetailViews(for task: Task) -> [PluginView] {
+        viewPlugins.filter(\.isEnabled).map { plugin in
+            PluginView(id: plugin.name, view: AnyView(plugin.taskDetailView(for: task)))
+        }
+    }
+
+    /// Los ajustes de todos los plugins, también de los apagados: así se pueden volver a encender.
+    func settingsViews() -> [PluginView] {
+        viewPlugins.map { plugin in
+            PluginView(id: plugin.name, view: AnyView(plugin.settingsView()))
+        }
+    }
+}
+
+/// Una vista aportada por un plugin, lista para un `ForEach`.
+struct PluginView: Identifiable {
+    /// El nombre del plugin: no hay dos iguales.
+    let id: String
+    /// Vistas de tipos distintos guardadas con un tipo común (borrado de tipo).
+    let view: AnyView
+}
+----
+<1> La app sigue usando un único registro, `shared`.
+<2> Antes era `private init()`. Sin `private`, cada prueba crea su propio registro vacío.
+
+El ViewModel recibe el almacenamiento *y* el registro, y guarda el último guardado:
+
+[source,swift]
+.TaskApp/Core/ViewModels/TaskListViewModel.swift
+----
+import Foundation
+import Observation
+
+@Observable
+final class TaskListViewModel {
+    /// Cada cambio en la lista (marcar, añadir, borrar o editar en el detalle) se guarda.
+    var tasks: [Task] = [
+        Task(title: "Preparar clase", priority: .high),
+        Task(title: "Revisar prácticas", priority: .medium),
+        Task(title: "Publicar materiales")
+    ] {
+        didSet { save() }
+    }
+
+    @ObservationIgnored private let storageProvider: StorageProvider
+    @ObservationIgnored private let registry: PluginRegistry // <1>
+    @ObservationIgnored private var loaded = false
+
+    /// El último guardado lanzado. Las pruebas esperan a que termine con
+    /// `await viewModel.lastSave?.value` antes de comprobar qué se ha guardado.
+    @ObservationIgnored private(set) var lastSave: _Concurrency.Task<Void, Never>? // <2>
+
+    /// Las dependencias se reciben desde fuera (inyección de dependencias): la app usa
+    /// las de verdad y las pruebas pasan otras que pueden controlar y revisar.
+    init(storageProvider: StorageProvider = JSONStorageProvider(), // <3>
+         registry: PluginRegistry = .shared) { // <4>
+        self.storageProvider = storageProvider
+        self.registry = registry
+        _Concurrency.Task { await loadTasks() }
+    }
+
+    /// Carga las tareas guardadas, solo la primera vez que se llama.
+    /// Si aún no hay fichero, se quedan las tareas de ejemplo.
+    func loadTasks() async {
+        guard !loaded else { return }
+        loaded = true
+        do {
+            tasks = try await storageProvider.loadTasks()
+        } catch {
+            print("No se han cargado tareas: \(error)")
+        }
+    }
+
+    func toggleCompletion(id: UUID) {
+        guard let index = tasks.firstIndex(where: { $0.id == id }) else { return }
+        tasks[index].isCompleted.toggle()
+    }
+
+    func addTask() {
+        tasks.append(Task(title: "Tarea de ejemplo"))
+    }
+
+    /// Borra una tarea. El ViewModel no sabe qué plugins hay: avisa al registro
+    /// antes y después, y el registro avisa a cada plugin de datos (observador).
+    func removeTask(id: UUID) {
+        guard let task = task(id: id) else { return }
+        registry.notifyTaskWillBeDeleted(task) // <5>
+        tasks.removeAll { $0.id == id }
+        registry.notifyTaskDidDelete(id: id)
+    }
+
+    /// La tarea con ese id, si sigue en la lista.
+    func task(id: UUID) -> Task? {
+        tasks.first { $0.id == id }
+    }
+
+    /// Sustituye la tarea que tiene el mismo id (la usa el detalle al editar).
+    func updateTask(_ task: Task) {
+        guard let index = tasks.firstIndex(where: { $0.id == task.id }) else { return }
+        tasks[index] = task
+    }
+
+    /// Guarda la lista completa. `_Concurrency.Task` es la tarea asíncrona de Swift:
+    /// el nombre completo evita confundirla con nuestro modelo `Task`.
+    private func save() {
+        let tasks = tasks
+        lastSave = _Concurrency.Task { // <6>
+            do {
+                try await storageProvider.saveTasks(tasks: tasks)
+            } catch {
+                print("No se han guardado las tareas: \(error)")
+            }
+        }
+    }
+}
+----
+<1> El registro con el que habla. Ya no nombra `PluginRegistry.shared` en ningún método.
+<2> El último guardado lanzado. `Task<Void, Never>` es una tarea asíncrona que no devuelve nada y no lanza errores; `await lastSave?.value` espera a que termine.
+<3> Los dos parámetros tienen valor por defecto: la app sigue escribiendo `TaskListViewModel(storageProvider: …)` y no cambia nada más.
+<4> Por defecto, el registro de la app.
+<5> Avisa al registro que ha recibido.
+<6> Guardamos la tarea del guardado en lugar de olvidarla.
+
+El plugin de fechas hace lo mismo con su guardado:
+
+[source,swift]
+.TaskApp/Features/DueDate/DueDatePlugin.swift
+----
+import SwiftUI
+import Observation
+
+/// Plugin de fechas de vencimiento. Guarda la fecha de cada tarea en su propio fichero;
+/// como plugin de datos, la borra cuando se borra la tarea; como plugin de vista,
+/// aporta la fecha de la fila, el selector del detalle y su ajuste.
+@Observable
+final class DueDatePlugin: DataPlugin, ViewPlugin {
+    let name = "Fechas de vencimiento"
+
+    /// Las fechas guardadas. Cada cambio se guarda.
+    private(set) var dueDates: [TaskDueDate] = [] {
+        didSet { save() }
+    }
+
+    @ObservationIgnored private let config: AppConfig
+    @ObservationIgnored private let storageProvider: DueDateStorageProvider
+    @ObservationIgnored private var loaded = false
+
+    /// El último guardado lanzado, para que las pruebas puedan esperarlo.
+    @ObservationIgnored private(set) var lastSave: _Concurrency.Task<Void, Never>? // <1>
+
+    init(config: AppConfig, storageProvider: DueDateStorageProvider = JSONDueDateStorageProvider()) {
+        self.config = config
+        self.storageProvider = storageProvider
+        _Concurrency.Task { await loadDueDates() }
+    }
+
+    /// Carga las fechas guardadas, solo la primera vez. Si no hay fichero, no hay fechas.
+    func loadDueDates() async {
+        guard !loaded else { return }
+        loaded = true
+        do {
+            dueDates = try await storageProvider.loadDueDates()
+        } catch {
+            print("No se han cargado fechas: \(error)")
+        }
+    }
+
+    /// La fecha de una tarea, si tiene.
+    func dueDate(for taskID: UUID) -> Date? {
+        dueDates.first { $0.taskID == taskID }?.date
+    }
+
+    /// Pone o quita (nil) la fecha de una tarea.
+    func setDueDate(_ date: Date?, for taskID: UUID) {
+        var updated = dueDates.filter { $0.taskID != taskID }
+        if let date {
+            updated.append(TaskDueDate(taskID: taskID, date: date))
+        }
+        dueDates = updated  // un solo cambio: se guarda una vez
+    }
+
+    // MARK: - DataPlugin: el registro nos avisa al borrar una tarea
+
+    func willDeleteTask(_ task: Task) {
+        guard dueDate(for: task.id) != nil else { return }
+        setDueDate(nil, for: task.id)
+        print("\(name): borrada la fecha de «\(task.title)»")
+    }
+
+    func didDeleteTask(id: UUID) {
+        print("\(name): la tarea \(id) ya no existe")
+    }
+
+    // MARK: - ViewPlugin: las vistas que el plugin aporta
+
+    /// El ajuste «Mostrar fechas de vencimiento».
+    var isEnabled: Bool { config.showDueDates }
+
+    func taskRowView(for task: Task) -> some View {
+        DueDateRowView(date: dueDate(for: task.id))
+    }
+
+    func taskDetailView(for task: Task) -> some View {
+        DueDateDetailView(dueDate: Binding(
+            get: { self.dueDate(for: task.id) },
+            set: { self.setDueDate($0, for: task.id) }
+        ))
+    }
+
+    func settingsView() -> some View {
+        Toggle("Mostrar fechas de vencimiento", isOn: Binding(
+            get: { self.config.showDueDates },
+            set: { self.config.showDueDates = $0 }
+        ))
+    }
+
+    private func save() {
+        let dueDates = dueDates
+        lastSave = _Concurrency.Task { // <2>
+            do {
+                try await storageProvider.saveDueDates(dueDates)
+            } catch {
+                print("No se han guardado las fechas: \(error)")
+            }
+        }
+    }
+}
+----
+<1> Igual que en el ViewModel.
+<2> Igual que en el ViewModel.
+
+Y los almacenamientos JSON reciben la carpeta:
+
+[source,swift]
+.TaskApp/Infrastructure/Persistence/JSONStorageProvider.swift
+----
+import Foundation
+
+/// Guarda las tareas en un fichero JSON en la carpeta Documentos del usuario.
+final class JSONStorageProvider: StorageProvider {
+    private let fileURL: URL
+
+    /// Sin carpeta, usa Documentos. Las pruebas le pasan una carpeta temporal
+    /// para no tocar los datos de verdad.
+    init(filename: String = "tasks.json", directory: URL? = nil) { // <1>
+        let folder = directory ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first! // <2>
+        fileURL = folder.appendingPathComponent(filename)
+    }
+
+    func loadTasks() async throws -> [Task] {
+        let data = try Data(contentsOf: fileURL)
+        return try JSONDecoder().decode([Task].self, from: data)
+    }
+
+    func saveTasks(tasks: [Task]) async throws {
+        let data = try JSONEncoder().encode(tasks)
+        // La carpeta Documentos no existe en todos los sistemas (por ejemplo, un Linux mínimo).
+        try FileManager.default.createDirectory(
+            at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: fileURL)
+    }
+}
+----
+<1> `directory` es opcional y por defecto `nil`: la app no pasa nada.
+<2> `??` significa «si es `nil`, usa lo de la derecha»: sin carpeta, Documentos, como hasta ahora.
+
+`JSONDueDateStorageProvider` (en `DueDateStorageProvider.swift`) recibe el mismo parámetro `directory`, con el mismo código.
+
+=== Paso 4: los dobles de prueba
+
+Todos los dobles en un fichero de la carpeta de pruebas. No van en la app: la app nunca los usa.
+
+[source,swift]
+.TaskAppTests/TestDoubles.swift
+----
+import Foundation
+@testable import TaskApp
+
+// Dobles de prueba: objetos que ocupan el lugar de una dependencia de verdad
+// (el disco, un plugin...) para que la prueba controle lo que pasa y lo revise.
+
+/// Un fallo inventado, para probar qué hace el código cuando algo va mal.
+struct SimulatedError: Error {} // <1>
+
+/// Espía de almacenamiento: devuelve las tareas que le digamos, apunta cada
+/// guardado y, si se le pide, falla al cargar.
+final class SpyStorageProvider: StorageProvider { // <2>
+    var tasksToLoad: [Task]
+    var failsOnLoad = false
+    /// Cada lista que le han mandado guardar, en orden.
+    private(set) var savedLists: [[Task]] = [] // <3>
+
+    init(tasksToLoad: [Task] = []) {
+        self.tasksToLoad = tasksToLoad
+    }
+
+    func loadTasks() async throws -> [Task] {
+        if failsOnLoad { throw SimulatedError() } // <4>
+        return tasksToLoad
+    }
+
+    func saveTasks(tasks: [Task]) async throws {
+        savedLists.append(tasks) // <5>
+    }
+}
+
+/// Lo mismo para las fechas del plugin DueDate.
+final class SpyDueDateStorageProvider: DueDateStorageProvider {
+    var datesToLoad: [TaskDueDate]
+    private(set) var savedLists: [[TaskDueDate]] = []
+
+    init(datesToLoad: [TaskDueDate] = []) {
+        self.datesToLoad = datesToLoad
+    }
+
+    func loadDueDates() async throws -> [TaskDueDate] {
+        datesToLoad
+    }
+
+    func saveDueDates(_ dueDates: [TaskDueDate]) async throws {
+        savedLists.append(dueDates)
+    }
+}
+
+/// Espía de plugin de datos: apunta los avisos del registro, en orden.
+final class SpyDataPlugin: DataPlugin { // <6>
+    let name = "Espía"
+    private(set) var events: [String] = []
+
+    func willDeleteTask(_ task: Task) {
+        events.append("antes de borrar «\(task.title)»") // <7>
+    }
+
+    func didDeleteTask(id: UUID) {
+        events.append("después de borrar")
+    }
+}
+
+/// Una carpeta temporal nueva y vacía. Cada prueba usa la suya.
+func makeTemporaryDirectory() throws -> URL { // <8>
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("TaskAppTests-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    return directory
+}
+----
+<1> Un error inventado para provocar fallos a propósito.
+<2> El espía cumple el protocolo `StorageProvider`: el ViewModel no nota la diferencia.
+<3> Lo que el espía apunta. `private(set)`: la prueba lo lee, pero solo el espía lo escribe.
+<4> Si la prueba lo pide, la carga falla, como si el fichero estuviera roto.
+<5> En lugar de escribir en disco, apunta la lista.
+<6> Un plugin de datos espía: no hace nada, solo apunta los avisos del registro y en qué orden llegan.
+<7> El texto incluye el título de la tarea: así se ve que el aviso «antes» todavía tiene la tarea.
+<8> Una carpeta nueva y vacía para cada prueba, dentro de la carpeta temporal del sistema. Funciona igual en los tres sistemas.
+
+=== Paso 5: las pruebas del ViewModel
+
+[source,swift]
+.TaskAppTests/TaskListViewModelTests.swift
+----
+import Foundation
+import Testing
+@testable import TaskApp
+
+/// Crea el ViewModel con un espía y un registro vacío, y espera a que cargue.
+/// Así la carga no llega a mitad de la prueba.
+func makeViewModel(storage: SpyStorageProvider, registry: PluginRegistry) async -> TaskListViewModel { // <1>
+    let viewModel = TaskListViewModel(storageProvider: storage, registry: registry)
+    await viewModel.loadTasks() // <2>
+    return viewModel
+}
+
+/// Pruebas del ViewModel. No hay vistas ni disco: se le pasa un espía
+/// en lugar del almacenamiento de verdad.
+@Suite("ViewModel: TaskListViewModel")
+struct TaskListViewModelTests {
+
+    // MARK: - Cargar
+
+    @Test("Al cargar, las tareas guardadas sustituyen a las de ejemplo")
+    func loadReplacesExamples() async {
+        let saved = [Task(title: "A"), Task(title: "B", priority: .high)]
+
+        let viewModel = await makeViewModel(storage: SpyStorageProvider(tasksToLoad: saved), registry: PluginRegistry())
+
+        #expect(viewModel.tasks == saved)
+    }
+
+    @Test("Si falla la carga, se quedan las tareas de ejemplo")
+    func failedLoadKeepsExamples() async { // <3>
+        let storage = SpyStorageProvider()
+        storage.failsOnLoad = true
+
+        let viewModel = await makeViewModel(storage: storage, registry: PluginRegistry())
+
+        #expect(viewModel.tasks.map(\.title) == ["Preparar clase", "Revisar prácticas", "Publicar materiales"])
+    }
+
+    @Test("Solo carga la primera vez")
+    func loadsOnlyOnce() async {
+        let storage = SpyStorageProvider(tasksToLoad: [Task(title: "Primera carga")])
+        let viewModel = await makeViewModel(storage: storage, registry: PluginRegistry())
+
+        storage.tasksToLoad = [Task(title: "Segunda carga")] // <4>
+        await viewModel.loadTasks()
+
+        #expect(viewModel.tasks.map(\.title) == ["Primera carga"])
+    }
+
+    // MARK: - Cambiar la lista
+
+    @Test("Añadir pone una tarea nueva al final")
+    func addAppendsTask() async {
+        let viewModel = await makeViewModel(storage: SpyStorageProvider(), registry: PluginRegistry())
+
+        viewModel.addTask()
+
+        #expect(viewModel.tasks.count == 1)
+        #expect(viewModel.tasks.last?.title == "Tarea de ejemplo")
+    }
+
+    @Test("Marcar varias veces alterna entre completada y pendiente", arguments: [1, 2, 3]) // <5>
+    func toggleAlternates(times: Int) async {
+        let task = Task(title: "Alternar")
+        let viewModel = await makeViewModel(storage: SpyStorageProvider(tasksToLoad: [task]), registry: PluginRegistry())
+
+        for _ in 0..<times {
+            viewModel.toggleCompletion(id: task.id)
+        }
+
+        // Un número impar de veces la deja completada.
+        #expect(viewModel.task(id: task.id)?.isCompleted == (times % 2 == 1))
+    }
+
+    @Test("Editar una tarea cambia esa y no las demás")
+    func updateChangesOnlyThatTask() async {
+        let first = Task(title: "Primera")
+        let second = Task(title: "Segunda")
+        let viewModel = await makeViewModel(storage: SpyStorageProvider(tasksToLoad: [first, second]), registry: PluginRegistry())
+
+        var edited = first
+        edited.title = "Primera editada"
+        viewModel.updateTask(edited)
+
+        #expect(viewModel.tasks == [edited, second])
+    }
+
+    @Test("Borrar quita la tarea de la lista")
+    func removeDeletesTask() async {
+        let first = Task(title: "Se queda")
+        let second = Task(title: "Se borra")
+        let viewModel = await makeViewModel(storage: SpyStorageProvider(tasksToLoad: [first, second]), registry: PluginRegistry())
+
+        viewModel.removeTask(id: second.id)
+
+        #expect(viewModel.tasks == [first])
+        #expect(viewModel.task(id: second.id) == nil)
+    }
+
+    @Test("Con un id que no existe, nada cambia")
+    func unknownIDChangesNothing() async {
+        let tasks = [Task(title: "Única")]
+        let viewModel = await makeViewModel(storage: SpyStorageProvider(tasksToLoad: tasks), registry: PluginRegistry())
+        let unknown = UUID()
+
+        viewModel.toggleCompletion(id: unknown) // <6>
+        viewModel.updateTask(Task(id: unknown, title: "No está"))
+        viewModel.removeTask(id: unknown)
+
+        #expect(viewModel.tasks == tasks)
+    }
+
+    // MARK: - Guardar
+
+    @Test("Cada cambio se guarda")
+    func changesAreSaved() async {
+        let storage = SpyStorageProvider()
+        let viewModel = await makeViewModel(storage: storage, registry: PluginRegistry())
+
+        viewModel.addTask()
+        // El guardado es asíncrono: esperamos a que termine antes de mirar el espía.
+        await viewModel.lastSave?.value // <7>
+
+        #expect(storage.savedLists.last == viewModel.tasks) // <8>
+    }
+
+    // MARK: - Avisos a los plugins (observador)
+
+    @Test("Al borrar, avisa a los plugins de datos antes y después")
+    func removeNotifiesPlugins() async {
+        let task = Task(title: "Con aviso")
+        let registry = PluginRegistry()
+        let plugin = SpyDataPlugin()
+        registry.register(plugin) // <9>
+        let viewModel = await makeViewModel(storage: SpyStorageProvider(tasksToLoad: [task]), registry: registry)
+
+        viewModel.removeTask(id: task.id)
+
+        #expect(plugin.events == ["antes de borrar «Con aviso»", "después de borrar"]) // <10>
+    }
+}
+----
+<1> Una función auxiliar que todas las pruebas usan para *preparar*. Cada prueba dice qué espía y qué registro usa.
+<2> El ViewModel empieza a cargar al crearse, en segundo plano. Esperamos a que termine aquí: si no, la carga podría llegar a mitad de la prueba y cambiar la lista.
+<3> El caso de error: si la carga falla, se quedan las tareas de ejemplo y la app no se cierra.
+<4> Cambiamos lo que devolvería el espía y volvemos a cargar: la lista no cambia, porque solo se carga la primera vez.
+<5> Tres casos: marcar una, dos y tres veces. Un número impar de veces la deja completada.
+<6> Los métodos que reciben un id que no existe no deben hacer nada (ni cerrar la app).
+<7> El guardado es asíncrono: esperamos a que termine antes de mirar el espía.
+<8> Lo último que se mandó guardar es la lista que tiene el ViewModel.
+<9> Un registro solo para esta prueba, con el plugin espía.
+<10> Los dos avisos, y en este orden: primero «antes» (con la tarea) y después «después».
+
+[NOTE]
+====
+*Por qué las pruebas son `async`.* `loadTasks()` y `lastSave?.value` son asíncronos y hay que esperarlos con `await`. Una prueba puede ser `async` sin más: Swift Testing la espera.
+====
+
+=== Paso 6: almacenamiento y ajustes
+
+El almacenamiento JSON se prueba con ficheros de verdad, pero en una carpeta temporal:
+
+[source,swift]
+.TaskAppTests/JSONStorageProviderTests.swift
+----
+import Foundation
+import Testing
+@testable import TaskApp
+
+/// Pruebas del almacenamiento JSON. Escriben ficheros de verdad, pero en una
+/// carpeta temporal: nunca en Documentos.
+@Suite("Almacenamiento: JSONStorageProvider")
+struct JSONStorageProviderTests {
+
+    @Test("Lo que se guarda se vuelve a leer igual")
+    func savedTasksCanBeLoaded() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) } // <1>
+        let tasks = [Task(title: "A", priority: .low), Task(title: "B", isCompleted: true)]
+
+        try await JSONStorageProvider(directory: directory).saveTasks(tasks: tasks)
+        // Otro proveedor sobre la misma carpeta: como al cerrar y abrir la app.
+        let loaded = try await JSONStorageProvider(directory: directory).loadTasks() // <2>
+
+        #expect(loaded == tasks)
+    }
+
+    @Test("Si aún no hay fichero, cargar lanza un error")
+    func loadingWithoutFileThrows() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        await #expect(throws: (any Error).self) { // <3>
+            try await JSONStorageProvider(directory: directory).loadTasks()
+        }
+    }
+
+    @Test("Si la carpeta no existe, guardar la crea")
+    func savingCreatesFolder() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let missingFolder = directory.appendingPathComponent("Documentos")
+
+        try await JSONStorageProvider(directory: missingFolder).saveTasks(tasks: [Task(title: "A")])
+
+        #expect(FileManager.default.fileExists(atPath: missingFolder.appendingPathComponent("tasks.json").path))
+    }
+}
+----
+<1> `defer` se ejecuta al salir de la función, pase lo que pase: la carpeta se borra aunque la prueba falle.
+<2> Un proveedor nuevo sobre la misma carpeta, como al cerrar y volver a abrir la app.
+<3> La prueba pasa si el código de dentro *lanza* un error. Sin fichero, cargar tiene que fallar (y el ViewModel se queda con sus tareas de ejemplo).
+
+Los ajustes usan `UserDefaults`. Cada prueba usa unos `UserDefaults` propios, con otro nombre, para no cambiar los de la app:
+
+[source,swift]
+.TaskAppTests/AppConfigTests.swift
+----
+import Foundation
+import Testing
+@testable import TaskApp
+
+/// Pruebas de los ajustes. Usan su propio UserDefaults («TaskAppTests.AppConfig»),
+/// no el de la app: no cambian los ajustes de verdad.
+/// Es una clase para poder limpiar al terminar: Swift Testing crea una instancia
+/// nueva para cada prueba, así que `init` prepara y `deinit` limpia.
+/// `.serialized`: todas comparten esos ajustes, así que se ejecutan de una en una.
+@Suite("Ajustes: AppConfig", .serialized) // <1>
+final class AppConfigTests { // <2>
+    static let suiteName = "TaskAppTests.AppConfig"
+    let defaults: UserDefaults
+
+    init() {
+        defaults = UserDefaults(suiteName: Self.suiteName)! // <3>
+        // Empezamos siempre con los ajustes vacíos, como la primera vez que se abre la app.
+        defaults.removePersistentDomain(forName: Self.suiteName) // <4>
+    }
+
+    deinit { // <5>
+        defaults.removePersistentDomain(forName: Self.suiteName)
+    }
+
+    @Test("La primera vez se muestra todo y se guarda en JSON")
+    func defaultValues() {
+        let config = AppConfig(defaults: defaults)
+
+        #expect(config.showDueDates)
+        #expect(config.showPriorities)
+        #expect(config.storageType == .json)
+    }
+
+    @Test("Los cambios se conservan al volver a abrir la app")
+    func changesArePersisted() {
+        let config = AppConfig(defaults: defaults)
+        config.showDueDates = false
+        config.showPriorities = false
+
+        // Una configuración nueva sobre los mismos UserDefaults: como al reiniciar.
+        let reopened = AppConfig(defaults: defaults) // <6>
+
+        #expect(reopened.showDueDates == false)
+        #expect(reopened.showPriorities == false)
+    }
+
+    @Test("Un almacenamiento desconocido vuelve a JSON")
+    func unknownStorageFallsBackToJSON() {
+        defaults.set("Papel", forKey: "storageType")
+
+        let config = AppConfig(defaults: defaults)
+
+        #expect(config.storageType == .json)
+    }
+}
+----
+<1> `.serialized`: las tres pruebas comparten los mismos ajustes, así que se ejecutan de una en una. Sin este rasgo, Swift Testing las ejecuta a la vez y se pisarían.
+<2> Una clase y no un `struct`: solo las clases tienen `deinit`.
+<3> `UserDefaults(suiteName:)` abre unos ajustes con nombre propio. `AppConfig` los recibe en su `init` desde la sesión 6.
+<4> Cada prueba empieza con los ajustes vacíos, como la primera vez que se abre la app.
+<5> Y al terminar, los deja vacíos.
+<6> Un `AppConfig` nuevo sobre los mismos ajustes es lo que pasa al reiniciar la app.
+
+=== Paso 7: el plugin y una prueba de integración
+
+[source,swift]
+.TaskAppTests/DueDatePluginTests.swift
+----
+import Foundation
+import Testing
+@testable import TaskApp
+
+/// Pruebas del plugin de fechas: sus datos, su ajuste y cómo responde cuando
+/// el núcleo borra una tarea. Como AppConfigTests, usan sus propios ajustes.
+@Suite("Plugin: DueDatePlugin", .serialized)
+final class DueDatePluginTests {
+    static let suiteName = "TaskAppTests.DueDatePlugin"
+    let defaults: UserDefaults
+    let config: AppConfig
+
+    init() {
+        defaults = UserDefaults(suiteName: Self.suiteName)!
+        defaults.removePersistentDomain(forName: Self.suiteName)
+        config = AppConfig(defaults: defaults)
+    }
+
+    deinit {
+        defaults.removePersistentDomain(forName: Self.suiteName)
+    }
+
+    /// Crea el plugin con un espía y espera a que cargue sus fechas.
+    func makePlugin(storage: SpyDueDateStorageProvider) async -> DueDatePlugin { // <1>
+        let plugin = DueDatePlugin(config: config, storageProvider: storage)
+        await plugin.loadDueDates()
+        return plugin
+    }
+
+    @Test("Carga las fechas guardadas")
+    func loadsSavedDates() async {
+        let taskID = UUID()
+        let date = Date(timeIntervalSince1970: 0)
+        let storage = SpyDueDateStorageProvider(datesToLoad: [TaskDueDate(taskID: taskID, date: date)])
+
+        let plugin = await makePlugin(storage: storage)
+
+        #expect(plugin.dueDate(for: taskID) == date)
+    }
+
+    @Test("Poner, cambiar y quitar la fecha de una tarea")
+    func setChangeAndRemoveDate() async {
+        let plugin = await makePlugin(storage: SpyDueDateStorageProvider())
+        let taskID = UUID()
+        let first = Date(timeIntervalSince1970: 0)
+        let second = Date(timeIntervalSince1970: 86_400)
+
+        plugin.setDueDate(first, for: taskID)
+        #expect(plugin.dueDate(for: taskID) == first)
+
+        plugin.setDueDate(second, for: taskID)
+        #expect(plugin.dueDate(for: taskID) == second)
+        #expect(plugin.dueDates.count == 1) // <2>
+
+        plugin.setDueDate(nil, for: taskID)
+        #expect(plugin.dueDate(for: taskID) == nil)
+    }
+
+    @Test("Cada cambio de fecha se guarda")
+    func changesAreSaved() async {
+        let storage = SpyDueDateStorageProvider()
+        let plugin = await makePlugin(storage: storage)
+        let taskID = UUID()
+
+        plugin.setDueDate(Date(timeIntervalSince1970: 0), for: taskID)
+        await plugin.lastSave?.value
+
+        #expect(storage.savedLists.last?.map(\.taskID) == [taskID])
+    }
+
+    @Test("Sus vistas se muestran según el ajuste «Mostrar fechas de vencimiento»")
+    func enabledFollowsSetting() async {
+        let plugin = await makePlugin(storage: SpyDueDateStorageProvider())
+
+        config.showDueDates = false // <3>
+        #expect(plugin.isEnabled == false)
+
+        config.showDueDates = true
+        #expect(plugin.isEnabled)
+    }
+
+    // Prueba de integración: ViewModel + registro + plugin, juntos.
+    @Test("Al borrar una tarea en la lista, el plugin borra su fecha")
+    func deletingTaskDeletesItsDate() async {
+        let task = Task(title: "Con fecha")
+        let plugin = await makePlugin(storage: SpyDueDateStorageProvider())
+        plugin.setDueDate(Date(), for: task.id)
+        let registry = PluginRegistry() // <4>
+        registry.register(plugin)
+        let viewModel = await makeViewModel(storage: SpyStorageProvider(tasksToLoad: [task]), registry: registry)
+
+        viewModel.removeTask(id: task.id) // <5>
+
+        #expect(plugin.dueDate(for: task.id) == nil) // <6>
+    }
+}
+----
+<1> Como con el ViewModel: crear y esperar a que cargue.
+<2> Cambiar la fecha no añade otra: sigue habiendo una por tarea.
+<3> El plugin sigue al ajuste «Mostrar fechas de vencimiento».
+<4> Prueba de integración: el plugin de verdad, el registro de verdad y el ViewModel de verdad. Solo el almacenamiento es un espía.
+<5> Se borra la tarea en el ViewModel, como hace el menú contextual de la lista…
+<6> …y la fecha desaparece del plugin. Es el patrón observador de la sesión 7, comprobado de punta a punta.
+
+=== Paso 8: pruebas de cada producto
+
+[source,swift]
+.TaskAppTests/PrioritiesTests.swift
+----
+// Pruebas que solo existen en los productos con la característica Prioridades.
+// Igual que el código, las pruebas también forman parte de la línea de productos:
+// en el producto base este fichero queda vacío al compilar.
+#if Prioridades // <1>
+import SwiftUI
+import Testing
+@testable import TaskApp
+
+@Suite("Característica: Prioridades")
+struct PrioritiesTests {
+
+    @Test("Cada prioridad tiene su color", arguments: zip( // <2>
+        [Priority.low, .medium, .high],
+        [Color.green, .yellow, .red]
+    ))
+    func priorityColor(priority: Priority, color: Color) {
+        #expect(priority.color == color)
+    }
+}
+#endif
+----
+<1> Todo el fichero queda vacío si el producto no tiene la característica *Prioridades*, igual que `Priority.color` en `Theme.swift`.
+<2> Tres casos, uno por prioridad.
+
+Ejecutadlas con cada producto:
+
+[source,bash]
+----
+# Linux y Windows
+swift test                     # producto base: 26 pruebas en 5 suites
+swift test --traits Premium    # Premium: 27 pruebas en 6 suites
+
+# macOS, desde la terminal
+xcodebuild test -project TaskApp.xcodeproj -scheme TaskApp -destination 'platform=macOS'
+xcodebuild test -project TaskApp.xcodeproj -scheme TaskApp -destination 'platform=macOS' \
+  SWIFT_ACTIVE_COMPILATION_CONDITIONS="DEBUG Premium Prioridades FechasVencimiento"
+----
+
+Esta es la salida de `swift test --traits Premium` en Windows (en Linux y macOS es igual, con `✔` en lugar de `√`):
+
+[source,text]
+----
+√ Suite "Modelo: Task y Priority" passed after 0.037 seconds.
+√ Suite "Característica: Prioridades" passed after 0.037 seconds.
+√ Test "Cada cambio de fecha se guarda" passed after 0.002 seconds.
+√ Test "Al borrar una tarea en la lista, el plugin borra su fecha" passed after 0.013 seconds.
+√ Suite "Plugin: DueDatePlugin" passed after 0.061 seconds.
+√ Suite "Ajustes: AppConfig" passed after 0.062 seconds.
+√ Test run with 27 tests in 6 suites passed after 0.063 seconds.
+----
+
+[NOTE]
+====
+Xcode cuenta *30* pruebas en el producto base y la terminal *26*: Xcode cuenta cada caso de una prueba con argumentos por separado (las tres veces de `toggleAlternates` y las tres prioridades de `priorityText`).
+====
+
+=== Paso 9: ¿detectan los fallos?
+
+Una prueba que nunca falla no sirve de nada. Romped el código a propósito: en `removeTask` del ViewModel, comentad el aviso `registry.notifyTaskWillBeDeleted(task)` y ejecutad las pruebas. Fallan dos, y cada una dice qué esperaba y qué ha encontrado:
+
+[source,text]
+----
+TaskListViewModelTests.swift:139 removeNotifiesPlugins(): Expectation failed:
+  plugin.events == ["antes de borrar «Con aviso»", "después de borrar"]
+  plugin.events → ["después de borrar"]
+
+DueDatePluginTests.swift:94 deletingTaskDeletesItsDate(): Expectation failed:
+  plugin.dueDate(for: task.id) == nil
+  plugin.dueDate(for: task.id) → 2026-12-03 12:39:59 +0000
+----
+
+La primera señala la causa: falta el aviso «antes». La segunda, la consecuencia que vería un usuario: la fecha se queda huérfana. Volved a dejar el código como estaba.
+
+=== Paso 10: las vistas previas
+
+El almacenamiento falso ya existía desde la sesión 6. Le damos unas tareas de ejemplo que cubran todos los casos:
+
+[source,swift]
+.TaskApp/Infrastructure/Persistence/MockStorageProvider.swift
+----
+/// Almacenamiento en memoria para las vistas previas (#Preview): no lee ni escribe
+/// nada en disco, así que la vista previa no toca las tareas de verdad.
+final class MockStorageProvider: StorageProvider {
+    private var storedTasks: [Task]
+
+    /// Por defecto, unas tareas de ejemplo con todos los casos: pendiente, completada,
+    /// con prioridad y sin ella.
+    init(tasks: [Task] = MockStorageProvider.exampleTasks) { // <1>
+        storedTasks = tasks
+    }
+
+    static let exampleTasks = [ // <2>
+        Task(title: "Preparar la sesión de pruebas", priority: .high),
+        Task(title: "Corregir prácticas", isCompleted: true, priority: .medium), // <3>
+        Task(title: "Publicar materiales")
+    ]
+
+    func loadTasks() async throws -> [Task] {
+        storedTasks
+    }
+
+    func saveTasks(tasks: [Task]) async throws {
+        storedTasks = tasks
+    }
+}
+----
+<1> Por defecto, las tareas de ejemplo; una vista previa puede pasar otras (por ejemplo, `[]` para ver la lista vacía).
+<2> `static`: son de la clase, no de cada objeto. Se escriben `MockStorageProvider.exampleTasks`.
+<3> Una pendiente con prioridad, una completada y una sin prioridad.
+
+La vista previa de la lista usa ese almacenamiento y su propia configuración:
+
+[source,swift]
+.TaskApp/Core/Views/TaskListView.swift
+----
+import SwiftUI
+
+struct TaskListView: View {
+    @State private var viewModel: TaskListViewModel
+    /// La configuración la crea la app y llega por el entorno: es la misma que edita Ajustes.
+    @Environment(AppConfig.self) private var config
+
+    /// Quien crea la lista decide dónde se guardan las tareas.
+    init(storageProvider: StorageProvider = JSONStorageProvider()) {
+        _viewModel = State(wrappedValue: TaskListViewModel(storageProvider: storageProvider))
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                // Cada fila: enlace al detalle de la tarea, con menú contextual para borrarla.
+                // Va escrita aquí dentro y no en una función aparte `-> some View`: con la
+                // función, la vista previa de este fichero se cerraba en Xcode 27.
+                ForEach(viewModel.tasks) { task in // <1>
+                    NavigationLink(destination: TaskDetailView(task: binding(for: task))) {
+                        TaskRowView(
+                            task: task,
+                            showPriorities: config.showPriorities,
+                            toggleCompletion: { viewModel.toggleCompletion(id: task.id) }
+                        )
+                        .contextMenu {
+                            Button("Eliminar tarea") {
+                                viewModel.removeTask(id: task.id)
+                            }
+                        }
+                    }
+                }
+            }
+            .toolbar {
+                Button("Añadir tarea") {
+                    viewModel.addTask()
+                }
+            }
+            .navigationTitle("Tareas")
+        }
+    }
+
+    /// Un enlace (Binding) para que el detalle edite la tarea. No toca los datos:
+    /// leer y escribir se traducen a métodos del ViewModel.
+    private func binding(for task: Task) -> Binding<Task> {
+        Binding(
+            get: { viewModel.task(id: task.id) ?? task },
+            set: { viewModel.updateTask($0) }
+        )
+    }
+}
+
+// Vista previa: Xcode la dibuja en el lienzo (Canvas) sin que haya que ejecutar la app
+// y navegar hasta ella. Usa tareas en memoria y una configuración propia: no toca tasks.json.
+#Preview { // <2>
+    TaskListView(storageProvider: MockStorageProvider()) // <3>
+        .environment(AppConfig()) // <4>
+}
+----
+<1> La fila va escrita dentro del `ForEach` (ver «Cuando una vista previa falla» en la teoría).
+<2> La vista previa va al final del fichero de la vista.
+<3> Tareas en memoria: la vista previa no lee ni escribe `tasks.json`.
+<4> `TaskListView` lee `AppConfig` del entorno. La app lo pone en `TaskApp.swift`; en la vista previa lo ponemos aquí. Si falta, la vista previa se cierra.
+
+Y una o varias por vista, con los datos escritos a mano:
+
+[source,swift]
+.TaskApp/Core/Views/TaskRowView.swift
+----
+import SwiftUI
+
+/// Fila de una tarea. No conoce el ViewModel ni los plugins: muestra lo que
+/// le dé el registro para esta tarea.
+struct TaskRowView: View {
+    let task: Task
+    let showPriorities: Bool
+    let toggleCompletion: () -> Void
+
+    var body: some View {
+        HStack {
+            Button(action: toggleCompletion) {
+                Image(systemName: task.isCompleted ? "checkmark.circle.fill" : "circle")
+                    .foregroundColor(.taskAccent)
+            }
+            .buttonStyle(.plain)
+            VStack(alignment: .leading) {
+                Text(task.title)
+                    .strikethrough(task.isCompleted)
+                ForEach(PluginRegistry.shared.taskRowViews(for: task)) { pluginView in
+                    pluginView.view
+                }
+#if Prioridades
+                if showPriorities, let priority = task.priority {
+                    Text("Prioridad: \(priority.rawValue)")
+                        .taskCaption(color: priority.color)
+                }
+#endif
+            }
+        }
+    }
+}
+
+// Una vista previa por caso. Cada una aparece como una pestaña en el lienzo.
+#Preview("Pendiente") { // <1>
+    TaskRowView(
+        task: Task(title: "Preparar la sesión de pruebas", priority: .high),
+        showPriorities: true,
+        toggleCompletion: {}
+    )
+    .padding()
+}
+
+#Preview("Completada") { // <2>
+    TaskRowView(
+        task: Task(title: "Corregir prácticas", isCompleted: true, priority: .medium),
+        showPriorities: true,
+        toggleCompletion: {}
+    )
+    .padding() // <3>
+}
+----
+<1> Con nombre: Xcode muestra las dos en pestañas.
+<2> El mismo componente con otra tarea.
+<3> Un margen para que no quede pegado al borde del lienzo.
+
+[source,swift]
+.TaskApp/Core/Views/TaskDetailView.swift
+----
+import SwiftUI
+
+/// Detalle de una tarea. Recibe un enlace (@Binding) a la tarea de la lista:
+/// lo que se edita aquí cambia la tarea del ViewModel, sin copias.
+/// Debajo, lo que añadan los plugins para esta tarea.
+struct TaskDetailView: View {
+    @Binding var task: Task
+
+    var body: some View {
+        Form {
+            TextField("Título de la tarea", text: $task.title)
+            Toggle("Completada", isOn: $task.isCompleted)
+            ForEach(PluginRegistry.shared.taskDetailViews(for: task)) { pluginView in
+                pluginView.view
+            }
+        }
+        .navigationTitle(task.title)
+    }
+}
+
+// `.constant` crea un Binding fijo: el detalle se ve, pero lo que se escribe no se guarda.
+#Preview {
+    NavigationStack {
+        TaskDetailView(task: .constant(Task(title: "Preparar la sesión de pruebas"))) // <1>
+    }
+    .padding()
+}
+----
+<1> `TaskDetailView` necesita un `Binding`. `.constant` crea uno fijo: el detalle se dibuja, pero lo que se escribe no se guarda. Con Xcode solo bastaría `@Previewable` (ver la teoría); SwiftOpenUI no lo tiene.
+
+Lo mismo en `SettingsView.swift`, `DueDateRowView.swift` (con fecha y sin fecha) y `DueDateDetailView.swift`. Así se ven en Xcode 27:
+
+[cols="1,1",frame=none,grid=none]
+|===
+2+a| .`TaskListView`: las tareas de ejemplo del almacenamiento falso
+image::s10-preview-lista.png[Vista previa de la lista con tres tareas de ejemplo; la segunda está completada y tachada,width=70%]
+a| .`TaskRowView`, «Pendiente»
+image::s10-preview-fila-pendiente.png[Vista previa de una fila pendiente]
+a| .`TaskRowView`, «Completada»
+image::s10-preview-fila-completada.png[Vista previa de una fila completada y tachada]
+a| .`TaskDetailView`
+image::s10-preview-detalle.png[Vista previa del detalle con el título y el interruptor Completada]
+a| .`SettingsView` en el producto base
+image::s10-preview-ajustes.png[Vista previa de Ajustes: el producto base no tiene características opcionales]
+a| .`DueDateRowView`, «Con fecha»
+image::s10-preview-fecha-con.png[Vista previa de la fecha de vencimiento de una fila]
+a| .`DueDateDetailView`
+image::s10-preview-fecha-detalle.png[Vista previa del interruptor y el selector de fecha]
+|===
+
+=== Paso 11: las pruebas en el pipeline
+
+En cada job de `productos.yml`, un paso «Pruebas» *antes* de «Compilar». Si falla una prueba, el job se para y ese producto no tiene paquete.
+
+En macOS, las condiciones de cada producto:
+
+[source,yaml]
+..github/workflows/productos.yml (fragmento)
+----
+      # Primero las pruebas: si alguna falla, el job se para y no hay paquete.
+      - name: Pruebas
+        run: |
+          # Las pruebas están en el esquema TaskApp. Para probar otro producto se compilan
+          # con sus condiciones, las mismas que su target (SWIFT_ACTIVE_COMPILATION_CONDITIONS).
+          case "${{ matrix.producto }}" in # <1>
+            Base)        CONDICIONES="" ;;
+            Prioridades) CONDICIONES="Prioridades" ;;
+            Premium)     CONDICIONES="Premium Prioridades FechasVencimiento" ;;
+          esac
+          xcodebuild test -project TaskApp.xcodeproj \
+            -scheme TaskApp -destination 'platform=macOS' \
+            -derivedDataPath build-pruebas \
+            SWIFT_ACTIVE_COMPILATION_CONDITIONS="DEBUG $CONDICIONES" \
+            CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= # <2>
+----
+<1> `case` elige las condiciones según el producto del job: las mismas que tiene su target en Xcode.
+<2> Las pruebas están en el scheme `TaskApp` y se compilan con las condiciones del producto (`DEBUG` hace falta para que `@testable import` funcione). La firma, como en el paso «Compilar» de la sesión 9.
+
+En Linux y en Windows, `swift test` con los traits del producto:
+
+[source,yaml]
+..github/workflows/productos.yml (fragmento)
+----
+      # Primero las pruebas, con las características del producto (sus traits).
+      - name: Pruebas
+        run: |
+          TRAITS=""
+          if [ "${{ matrix.producto }}" != Base ]; then
+            TRAITS="--traits ${{ matrix.producto }}"
+          fi
+          swift test $TRAITS # <1>
+----
+<1> Igual que `swift build`, con los mismos traits.
+
+[source,yaml]
+..github/workflows/productos.yml (fragmento)
+----
+      # Primero las pruebas, con las características del producto (sus traits).
+      - name: Pruebas
+        run: |
+          $traits = @()
+          if ("${{ matrix.producto }}" -ne "Base") {
+            $traits = @("--traits", "${{ matrix.producto }}")
+          }
+          swift test @traits
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } # <1>
+----
+<1> PowerShell no para el paso cuando un programa falla: hay que mirar `$LASTEXITCODE` y salir con ese código para que el job salga en rojo.
+
+=== Paso 12: un pull request para entrar en `main`
+
+Hasta ahora todo se subía directamente a `main`. Desde hoy, cada cambio llega por un *pull request* (PR): se trabaja en una rama, se abre el PR, el pipeline prueba los nueve productos y solo entonces se puede fusionar.
+
+*1. Un comentario con los paquetes en cada PR.* Quien revisa puede descargar el producto y probarlo sin compilar. El comentario se actualiza en cada push, en lugar de añadir uno nuevo:
+
+[source,yaml]
+..github/workflows/productos.yml (fragmento)
+----
+  # ---------- Pull request: un comentario con los paquetes para probarlos ----------
+  comentario:
+    needs: [macos, linux, windows]
+    if: always() && github.event_name == 'pull_request' # <1>
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write        # escribir el comentario en el PR # <2>
+      actions: read               # leer la lista de artefactos de esta ejecución
+    steps:
+      - name: Preparar el mensaje
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          RUN="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          icono() { [ "$1" = success ] && echo "✅" || echo "❌"; }
+          {
+            echo "### Paquetes de este pull request"
+            echo
+            echo "Pruebas y compilación: macOS $(icono ${{ needs.macos.result }}) · Linux $(icono ${{ needs.linux.result }}) · Windows $(icono ${{ needs.windows.result }})"
+            echo
+            echo "| Paquete | Descarga |"
+            echo "|---|---|"
+            # Un enlace por paquete (las capturas no). Hay que haber iniciado sesión en GitHub.
+            gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts" \
+              --jq '.artifacts[] | select(.name | startswith("TaskApp-")) | .name + " " + (.id | tostring)' | # <3>
+              sort | while read -r nombre id; do
+                echo "| $nombre | [descargar]($RUN/artifacts/$id) |"
+              done
+            echo
+            echo "Commit ${{ github.event.pull_request.head.sha }} · [ejecución completa]($RUN)"
+          } > comentario.md
+          cat comentario.md
+      # Un solo comentario por PR: en cada push se actualiza en lugar de añadir otro.
+      - uses: marocchino/sticky-pull-request-comment@v2 # <4>
+        with:
+          header: paquetes # <5>
+          path: comentario.md
+----
+<1> Solo en pull requests, y también si algún job ha fallado (`always()`): así el comentario dice qué ha fallado.
+<2> El token de GitHub solo puede escribir comentarios si se le da este permiso.
+<3> `gh api` pide a GitHub los artefactos de esta ejecución, con su `id`, y `--jq` se queda con los paquetes (no las capturas). Con el `id` se construye el enlace de descarga.
+<4> Una action de la comunidad que escribe el comentario o actualiza el que ya había.
+<5> El nombre con el que la action reconoce *su* comentario.
+
+*2. Proteger `main`.* En el repositorio: *Settings › Rules › Rulesets › New ruleset › New branch ruleset*:
+
+. *Ruleset name* `main`, *Enforcement status* `Active`.
+. *Target branches › Add target › Include default branch*.
+. Marcad *Restrict deletions* y *Block force pushes*.
+. Marcad *Require a pull request before merging* y, dentro, *Required approvals* `1`.
+. Marcad *Require status checks to pass* y añadid los nueve jobs: `macOS (Base)`, `macOS (Prioridades)`, `macOS (Premium)`, `Linux (Base)`… (aparecen en la lista después de la primera ejecución en un PR).
+. *Create*.
+
+*3. El flujo de trabajo.*
+
+[source,bash]
+----
+git switch -c sesion-10           # una rama para el cambio
+# ... cambios, commits ...
+git push -u origin sesion-10
+gh pr create --base main --title "Sesión 10: pruebas y vistas previas"   # o desde la web
+----
+
+En la pestaña del PR aparecen los nueve jobs y, al terminar, el comentario con los paquetes. Con todo en verde y una aprobación, *Merge pull request*. Si un job falla, el botón queda bloqueado: se arregla en la misma rama, se sube y el PR se vuelve a probar solo.
+
+== Actividad: BookApp con pruebas
+
+=== Qué hay que hacer
+
+. *Target de pruebas* en Xcode y `testTarget` en `Package.swift`, con los mismos ajustes que la app.
+. *Pruebas del modelo:* al menos una con argumentos y una de guardar y leer en JSON.
+. *Pruebas del ViewModel con un espía:* cargar (bien y con error), añadir, editar y borrar, y que cada cambio se guarda.
+. *Una prueba de integración* por cada plugin de datos: al borrar en el ViewModel, el plugin borra sus datos.
+. *Una prueba por característica opcional*, dentro de su `#if`.
+. *Vistas previas* de todas las vistas, con un almacenamiento falso y varios estados (vacía, con datos, completada…).
+. *El paso «Pruebas»* en el pipeline, el comentario con los paquetes y la protección de `main`.
+
+=== Comprobad vuestras pruebas
+
+* Romped a propósito cada método del ViewModel: ¿falla al menos una prueba? ¿El mensaje dice qué ha pasado?
+* Ejecutad las pruebas dos veces seguidas: ¿pasan las dos veces? (Si la segunda falla, alguna prueba deja datos guardados.)
+* ¿Alguna prueba escribe en vuestros datos de verdad (Documentos, `UserDefaults.standard`)?
+* Abrid un PR con una prueba en rojo: ¿se puede fusionar?
+
+== Entregable y criterios de revisión
+
+* El enlace a un PR fusionado con los nueve jobs en verde y el comentario con los paquetes.
+* El enlace a un PR con una prueba en rojo que GitHub no deja fusionar.
+* Una captura del navegador de pruebas de Xcode (o la salida de `swift test`) con todas las pruebas.
+* Capturas de las vistas previas.
+
+[cols="1,3",options="header"]
+|===
+| Qué se evalúa | Qué debéis demostrar
+
+| *Pruebas unitarias*
+| Modelo y ViewModel probados sin disco ni interfaz, con dobles; cada prueba prepara, actúa y comprueba una sola cosa.
+
+| *Integración*
+| El ViewModel, el registro y cada plugin de datos probados juntos.
+
+| *Línea de productos*
+| Las pruebas de cada característica solo existen en sus productos, y el pipeline prueba todos los productos.
+
+| *Vistas previas*
+| Cada vista tiene vistas previas con datos falsos y los estados importantes.
+
+| *Flujo*
+| `main` protegido: solo se entra por PR, con las pruebas en verde y una aprobación.
+|===

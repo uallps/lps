@@ -13,3 +13,4 @@
 ** xref:session-7.adoc[Sesión 7: SwiftData y plugins de datos]
 ** xref:session-8.adoc[Sesión 8: Plugins de vista]
 ** xref:session-9.adoc[Sesión 9: Línea de productos con GitHub Actions]
+** xref:session-10.adoc[Sesión 10: Pruebas y vistas previas]

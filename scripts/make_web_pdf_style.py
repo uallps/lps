@@ -130,6 +130,9 @@ ul, ol { margin-bottom: .75em !important; }
 li { margin-bottom: .15em !important; }
 h2, h3, h4 { break-after: avoid-page !important; page-break-after: avoid !important; }
 table, .admonitionblock, .imageblock, .listingblock, .sidebarblock { break-inside: avoid !important; page-break-inside: avoid !important; }
+/* Un listado largo sí se parte: si no, salta entero a la página siguiente y deja una casi vacía. */
+.listingblock.largo { break-inside: auto !important; page-break-inside: auto !important; }
+.listingblock > .title { break-after: avoid-page !important; page-break-after: avoid !important; }
 </style>
 """
 
@@ -138,6 +141,10 @@ for name in sys.argv[1:] or ["session-2", "session-2-taskapp", "session-2-practi
     src = root / "build" / "html" / "fundamentos" / f"{name}.html"
     html = src.read_text()
     html = html.replace("</head>", css + "\n</head>")
+    # Marca los listados de más de 30 líneas para que se puedan partir entre páginas.
+    def marcar(m):
+        return m.group(0).replace('class="listingblock', 'class="listingblock largo', 1) if m.group(0).count("\n") > 30 else m.group(0)
+    html = re.sub(r'<div class="listingblock[^"]*">.*?</pre>', marcar, html, flags=re.S)
     (outdir / f"{name}.html").write_text(html)
 
 # Convert the teacher guide markdown to a simple standalone HTML first using pandoc externally.
